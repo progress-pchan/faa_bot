@@ -75,6 +75,20 @@ DEEP_TRIGGERS = (
 DEEP_SEARCH_TRIGGERS = ("調べて", "検索して", "検索", "最新情報")
 DEEP_LIMIT_TEXT = f"Deep（深く考える）返答は1日{DEEP_USER_DAILY_LIMIT}回までです。明日またご利用ください。"
 DEEP_EMPTY_TEXT = "深く考えてほしい内容も添えてメンションしてください。"
+
+# ---- 連携先Claudeとの分担（通常メンションはClaude側が処理し、Groqはフォールバック） ----
+# 通常のメンションは、Botアカウントで参加している連携先Claudeが数分かけて返答する。
+# Groqは即答せず、一定時間たってもメンションへのBot名義の返信がなければ代わりに答える。
+# ただし即時返答の明示（URGENT_TRIGGERS）が含まれるメンションと、Deepは従来通りGroqが即答する。
+FALLBACK_DELAY_SECONDS = 600   # 連携先Claudeの応答を待つ時間（秒）。超えたらGroqがフォールバック返答する
+URGENT_TRIGGERS = (
+    # 日本語（「すぐに返答」「いますぐに」のような即時返答の明示）
+    "すぐに返答", "すぐ返答", "いますぐ", "今すぐ", "すぐに答えて", "すぐに返して",
+    "すぐ答えて", "すぐ返して", "至急",
+    # 英語（小文字化して照合する）
+    "reply now", "respond now", "answer now", "right now", "immediately",
+    "asap", "as soon as possible", "urgent",
+)
 # サーバー絵文字。回答中に 0〜MAX_EMOJI 個まで使ってよい（名前: 意味）。サーバーに同名の絵文字が必要。
 EMOJI_GUIDE = {
     "kusa": "草(面白い)",
@@ -139,6 +153,18 @@ def deep_search_requested(text: str) -> bool:
     return any(trigger in text for trigger in DEEP_SEARCH_TRIGGERS)
 
 
+def is_urgent(text: str) -> bool:
+    """即時返答の明示（日本語・英語）が含まれていれば True。そのメンションはGroqが即答する。"""
+    lowered = text.lower()
+    return any(trigger in lowered for trigger in URGENT_TRIGGERS)
+
+
+def _is_reply_to(item, message_id: int) -> bool:
+    """その発言が、指定メッセージへの返信かどうか。"""
+    ref = getattr(item, "reference", None)
+    return ref is not None and getattr(ref, "message_id", None) == message_id
+
+
 BUSY_TEXT = "いま混み合っています。少し待ってからもう一度メンションしてください。"
 ERROR_TEXT = "うまく返答を作れませんでした。少し待ってからもう一度お試しください。"
 EMPTY_TEXT = "ご用件をメッセージに添えてメンションしてください。"
@@ -198,6 +224,7 @@ class AIReply(commands.Cog):
         self._daily: dict[int, tuple[str, int]] = {}
         self._deep_daily: dict[int, tuple[str, int]] = {}
         self._blocked_until = 0.0   # 429後、この時刻までAPIを呼ばない
+        self._fallback_tasks: dict[int, asyncio.Task] = {}   # フォールバック待ち（メンションのメッセージID→タスク）
         self.state_path = Path(config.get("AI_STATE_PATH") or STATE_FILE)
         self.state = self._load_state()
         self._user_searches: dict[int, tuple[str, int]] = {}
@@ -273,6 +300,9 @@ class AIReply(commands.Cog):
             LOGGER.warning("GROQ_API が .env に見つかりません。AI返答は定型文でエラーを返します。")
 
     async def cog_unload(self):
+        for task in self._fallback_tasks.values():
+            task.cancel()
+        self._fallback_tasks.clear()
         if self.session:
             await self.session.close()
 
@@ -435,6 +465,15 @@ class AIReply(commands.Cog):
             tokuhen = self.bot.get_cog("Tokuhen")   # 前期特編の時間割はAIを使わず即答する（利用回数にも数えない）
             if tokuhen is not None and await tokuhen.try_handle(message, question):
                 return
+        if deep or is_urgent(question):
+            await self._respond(message, question, deep)
+        else:
+            # 通常のメンションは連携先Claudeが処理する。Groqは即答せず、
+            # 一定時間たっても返信がなければフォールバックとして答える
+            self._schedule_fallback(message, question)
+
+    async def _respond(self, message: discord.Message, question: str, deep: bool):
+        """Groqで即時に返答する本体。緊急メンション・Deepと、フォールバック時に使う。"""
         if not self.api_key:
             await self._safe_reply(message, NO_KEY_TEXT)
             return
@@ -493,6 +532,39 @@ class AIReply(commands.Cog):
         if handled:
             return
         await self._send(message, answer)
+
+    # ---------- 連携先Claudeへの委譲とフォールバック ----------
+    def _schedule_fallback(self, message: discord.Message, question: str):
+        if message.id in self._fallback_tasks:
+            return
+        task = asyncio.create_task(self._fallback_later(message, question))
+        self._fallback_tasks[message.id] = task
+        task.add_done_callback(lambda _task: self._fallback_tasks.pop(message.id, None))
+
+    async def _fallback_later(self, message: discord.Message, question: str):
+        try:
+            await asyncio.sleep(FALLBACK_DELAY_SECONDS)
+            if await self._answered_by_bot(message):
+                LOGGER.info("連携先Claudeの応答を確認したため、Groqフォールバックは行いません (message_id=%s)", message.id)
+                return
+            LOGGER.info("連携先Claudeの応答がないため、Groqがフォールバック返答します (message_id=%s)", message.id)
+            await self._respond(message, question, False)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("Groqフォールバックに失敗しました")
+
+    async def _answered_by_bot(self, message: discord.Message) -> bool:
+        """メンションへの返信としてBot名義の投稿が既にあれば True（連携先Claudeが応答済みとみなす）。"""
+        if self.bot.user is None:
+            return False
+        try:
+            async for item in message.channel.history(limit=100, after=message):
+                if item.author.id == self.bot.user.id and _is_reply_to(item, message.id):
+                    return True
+        except discord.HTTPException:
+            return False
+        return False
 
     # ---------- 文脈 ----------
     def _clean(self, message: discord.Message) -> str:
