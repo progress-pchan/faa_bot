@@ -36,6 +36,7 @@ def make_message(content, msg_id=10):
         reference=None,
         author=SimpleNamespace(id=1, bot=False, display_name="質問者"),
         channel=SimpleNamespace(id=5),
+        add_reaction=AsyncMock(),
     )
 
 
@@ -61,6 +62,14 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         message = make_message("<@999> 天気は？")
         await cog.on_message(message)
         cog._respond.assert_not_awaited()
+        self.assertEqual(cog.scheduled, [(message, "天気は？")])
+        message.add_reaction.assert_awaited_once_with(ar.ACK_REACTION)
+
+    async def test_ack_failure_does_not_break_routing(self):
+        cog = make_routing_cog()
+        message = make_message("<@999> 天気は？")
+        message.add_reaction = AsyncMock(side_effect=RuntimeError("権限なし"))
+        await cog.on_message(message)
         self.assertEqual(cog.scheduled, [(message, "天気は？")])
 
     async def test_deep_still_goes_to_groq_immediately(self):

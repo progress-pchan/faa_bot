@@ -81,6 +81,7 @@ DEEP_EMPTY_TEXT = "深く考えてほしい内容も添えてメンションし�
 # Groqは即答せず、一定時間たってもメンションへのBot名義の返信がなければ代わりに答える。
 # ただし即時返答の明示（URGENT_TRIGGERS）が含まれるメンションと、Deepは従来通りGroqが即答する。
 FALLBACK_DELAY_SECONDS = 600   # 連携先Claudeの応答を待つ時間（秒）。超えたらGroqがフォールバック返答する
+ACK_REACTION = "👍"   # メンション検知と同時にコード側が付ける受付表示。巡回側のClaudeは処理開始時に内容に合う別の絵文字を追加する
 URGENT_TRIGGERS = (
     # 日本語（「すぐに返答」「いますぐに」のような即時返答の明示）
     "すぐに返答", "すぐ返答", "いますぐ", "今すぐ", "すぐに答えて", "すぐに返して",
@@ -445,6 +446,7 @@ class AIReply(commands.Cog):
         if not self._allowed_place(message):
             return
 
+        await self._ack(message)   # 検知の合図。Groq担当分はこの直後に返答する
         question = self._clean(message).strip()
         if message.attachments:
             question += "\n（添付ファイルあり。内容は読めません）"
@@ -534,6 +536,13 @@ class AIReply(commands.Cog):
         await self._send(message, answer)
 
     # ---------- 連携先Claudeへの委譲とフォールバック ----------
+    async def _ack(self, message: discord.Message):
+        """メンション検知の合図（ACK_REACTION）を即時に付ける。付けられなくても返答フローは止めない。"""
+        try:
+            await message.add_reaction(ACK_REACTION)
+        except Exception:
+            LOGGER.debug("受付リアクションを付けられませんでした", exc_info=True)
+
     def _schedule_fallback(self, message: discord.Message, question: str):
         if message.id in self._fallback_tasks:
             return
