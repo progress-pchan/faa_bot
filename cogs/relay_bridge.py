@@ -5,7 +5,7 @@ faa_bot本体がGatewayでメンションを即時検知し（cogs/ai_reply.py�
 返信文を戻す。Discordへの投稿はこのモジュールが検証して行う。
 DiscordトークンはWispbyte側だけに置き、Claude側へは渡さない。
 
-環境変数:
+設定（.env ファイル＝bot.config、または環境変数。他のCogと同じ流儀）:
   RELAY_KEY        リレー用キー（未設定ならリレーは無効。ai_replyは従来通り
                    Groqフォールバックのみで動く）
   RELAY_PORT      待ち受けポート（既定 8080。Wispbyteの割り当てポートに合わせる）
@@ -237,12 +237,18 @@ class RelayBridge(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.key = os.environ.get("RELAY_KEY", "").strip()
+        # 設定は他のCogと同様に .env（bot.config）を優先し、環境変数でも上書きできる
+        config = getattr(bot, "config", {}) or {}
+
+        def setting(name: str, default: str = "") -> str:
+            return str(config.get(name) or os.environ.get(name) or default)
+
+        self.key = setting("RELAY_KEY").strip()
         try:
-            self.port = int(os.environ.get("RELAY_PORT", RELAY_PORT_DEFAULT))
+            self.port = int(setting("RELAY_PORT", str(RELAY_PORT_DEFAULT)))
         except ValueError:
             self.port = RELAY_PORT_DEFAULT
-        queue_path = os.environ.get("RELAY_QUEUE_PATH", str(QUEUE_FILE_DEFAULT))
+        queue_path = setting("RELAY_QUEUE_PATH", str(QUEUE_FILE_DEFAULT))
         self.queue = RelayQueue(queue_path)
         self.service = RelayService(self.queue, self._post_reply)
         self.enabled = False

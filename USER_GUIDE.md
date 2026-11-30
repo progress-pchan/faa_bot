@@ -357,7 +357,7 @@ Bot にメンションすると返答します。メンションするとまず 
 
 通常メンションは、Bot 本体（Wispbyte 側）がキューに保存し、連携先 Muse が HTTP API でキューだけを確認して返信文を戻します。投稿は Bot 本体が行い、Discord トークンが Wispbyte の外に出ることはありません。
 
-- 有効化には環境変数 `RELAY_KEY`（リレー用キー）と `RELAY_PORT`（Wispbyte の割り当てポート）が必要です。未設定の場合は従来通りフォールバックのみで動作します
+- 有効化には `.env` の `RELAY_KEY`（リレー用キー）と `RELAY_PORT`（Wispbyte の割り当てポート）が必要です。未設定の場合は従来通りフォールバックのみで動作します
 - API: `GET /relay/flag`（未処理の有無のみ・未認証）、`GET /relay/queue`（取得して処理中に変更）、`POST /relay/reply`（返信を投稿）、`POST /relay/silent`（無言判定）、`POST /relay/release`（未処理へ戻す）。`flag` 以外は `X-Relay-Key` ヘッダー必須です
 - キューは `relay_queue.json` に保存され、再起動後も未処理分が残ります。Groq フォールバックが投稿した項目は閉じられ、遅れてきた Muse 側の返信は投稿されません
 
