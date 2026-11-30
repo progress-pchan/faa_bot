@@ -1,3 +1,4 @@
+import os
 import time
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from cogs import ai_reply as ar
 from cogs.ai_reply import AIReply
-from cogs.relay_bridge import RelayQueue, RelayService, key_matches
+from cogs.relay_bridge import RelayBridge, RelayQueue, RelayService, key_matches
 
 
 def make_item(event_id="100", **overrides):
@@ -290,6 +291,40 @@ class RelayFallbackTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ar, "FALLBACK_DELAY_SECONDS", 0):
             await cog._fallback_later(message, "天気は？")
         relay.mark_fallback_done.assert_not_awaited()
+
+
+class RelayBridgeSettingsTests(unittest.TestCase):
+    def test_reads_settings_from_bot_config(self):
+        # faa_botの設定は .env → bot.config 経由（DISCORD_BOT_TOKEN や GROQ_API と同じ）
+        with TemporaryDirectory() as tmp:
+            queue_path = str(Path(tmp) / "q.json")
+            cog = RelayBridge(SimpleNamespace(config={
+                "RELAY_KEY": "secret",
+                "RELAY_PORT": "9999",
+                "RELAY_QUEUE_PATH": queue_path,
+            }))
+            self.assertEqual(cog.key, "secret")
+            self.assertEqual(cog.port, 9999)
+            self.assertEqual(str(cog.queue.path), queue_path)
+
+    def test_environ_fallback_and_config_priority(self):
+        with TemporaryDirectory() as tmp:
+            queue_path = str(Path(tmp) / "q.json")
+            env = {"RELAY_KEY": "from-env", "RELAY_QUEUE_PATH": queue_path}
+            with patch.dict(os.environ, env, clear=True):
+                cog = RelayBridge(SimpleNamespace(config={}))
+                self.assertEqual(cog.key, "from-env")
+                cog = RelayBridge(SimpleNamespace(config={"RELAY_KEY": "from-config"}))
+                self.assertEqual(cog.key, "from-config")
+
+    def test_defaults_without_settings(self):
+        with TemporaryDirectory() as tmp:
+            queue_path = str(Path(tmp) / "q.json")
+            with patch.dict(os.environ, {}, clear=True):
+                cog = RelayBridge(SimpleNamespace(
+                    config={"RELAY_QUEUE_PATH": queue_path}))
+                self.assertEqual(cog.key, "")
+                self.assertEqual(cog.port, 8080)
 
 
 if __name__ == "__main__":
