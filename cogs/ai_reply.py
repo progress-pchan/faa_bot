@@ -470,8 +470,12 @@ class AIReply(commands.Cog):
         if deep or is_urgent(question):
             await self._respond(message, question, deep)
         else:
-            # 通常のメンションは連携先Claudeが処理する。Groqは即答せず、
-            # 一定時間たっても返信がなければフォールバックとして答える
+            # 通常のメンションは連携先Claudeが処理する。リレーが有効なら
+            # キューへ渡し、Groqは即答せず、一定時間たっても返信がなければ
+            # フォールバックとして答える
+            relay = self._relay_cog()
+            if relay is not None and relay.enabled:
+                await relay.enqueue_mention(message, question)
             self._schedule_fallback(message, question)
 
     async def _respond(self, message: discord.Message, question: str, deep: bool):
@@ -536,6 +540,16 @@ class AIReply(commands.Cog):
         await self._send(message, answer)
 
     # ---------- 連携先Claudeへの委譲とフォールバック ----------
+    def _relay_cog(self):
+        """リレーCog（cogs/relay_bridge.py）を返す。未登録・取得失敗なら None。"""
+        bot = getattr(self, "bot", None)
+        if bot is None:
+            return None
+        try:
+            return bot.get_cog("RelayBridge")
+        except Exception:
+            return None
+
     async def _ack(self, message: discord.Message):
         """メンション検知の合図（ACK_REACTION）を即時に付ける。付けられなくても返答フローは止めない。"""
         try:
@@ -558,6 +572,12 @@ class AIReply(commands.Cog):
                 return
             LOGGER.info("連携先Claudeの応答がないため、Groqがフォールバック返答します (message_id=%s)", message.id)
             await self._respond(message, question, False)
+            if await self._answered_by_bot(message):
+                # Groqが実際に投稿できたらキューの項目を閉じ、
+                # Claude側の遅延返信が二重投稿になるのを防ぐ
+                relay = self._relay_cog()
+                if relay is not None:
+                    await relay.mark_fallback_done(message.id)
         except asyncio.CancelledError:
             raise
         except Exception:
