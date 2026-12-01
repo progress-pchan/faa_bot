@@ -247,6 +247,31 @@ class TtsHandlerAuthTests(unittest.IsolatedAsyncioTestCase):
         jobs = json.loads(response.text)
         self.assertEqual(jobs[0]["text"], "こんにちは")
 
+    async def test_enqueue_requires_relay_key(self):
+        self.cog.tts_enabled = True
+        body = {"event_id": "100", "channel_id": "5", "text": "こんにちは"}
+        ng = await self.cog._handle_tts_enqueue(FakeRequest(
+            headers={"X-Tts-Key": "tts-secret"}, body=body))
+        self.assertEqual(ng.status, 401)
+
+    async def test_enqueue_creates_job_with_ack(self):
+        self.cog.tts_enabled = True
+        ack = SimpleNamespace(id=999)
+        target = SimpleNamespace(reply=AsyncMock(return_value=ack))
+        channel = SimpleNamespace(fetch_message=AsyncMock(return_value=target))
+        self.cog.bot.get_channel = lambda _id: channel
+        body = {"event_id": "100", "channel_id": "5", "author_id": "7",
+                "author": "依頼者", "text": "こんにちは"}
+        response = await self.cog._handle_tts_enqueue(FakeRequest(
+            headers={"X-Relay-Key": "relay-secret"}, body=body))
+        self.assertEqual(response.status, 200)
+        payload = json.loads(response.text)
+        self.assertEqual(payload["message_id"], "999")
+        job = await self.cog.tts_queue.get("100")
+        self.assertEqual(job["style_id"], 10)
+        self.assertEqual(job["message_id"], "999")
+        self.assertTrue(self.cog.tts_queue.has_pending())
+
 
 class FakeRequest:
     def __init__(self, headers=None, body=None, query=None):

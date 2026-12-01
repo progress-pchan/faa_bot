@@ -37,6 +37,11 @@ API（キーは X-Tts-Key ヘッダー。/tts/flag のみ未認証）:
   POST /tts/fail             {job_id, reason?} 生成失敗として failed にし、
                              チャンネルへ失敗を通知する
 
+連携先Claudeがメンション依頼で読み上げを生成する場合は、RELAY_KEY で
+POST /tts/enqueue {event_id, guild_id?, channel_id, author_id?, author?,
+text, style_id?} を呼ぶ。/tts と同じ検証でジョブをキューへ入れ、
+生成中メッセージへ音声を返信する。
+
 モデル管理（インストールする音声モデルの変更）も同じサーバーで行う。
 「希望するモデル一覧（desired）」は連携先Claudeが RELAY_KEY で設定し、
 生成デーモンが TTS_KEY で取得して自分のVMへダウンロード/削除し、
@@ -584,6 +589,7 @@ class RelayBridge(commands.Cog):
             app.router.add_post("/relay/reply", self._handle_reply)
             app.router.add_post("/relay/silent", self._handle_silent)
             app.router.add_post("/relay/release", self._handle_release)
+            app.router.add_post("/tts/enqueue", self._handle_tts_enqueue)
         if self.tts_key:
             app.router.add_get("/tts/flag", self._handle_tts_flag)
             app.router.add_get("/tts/queue", self._handle_tts_queue)
@@ -886,6 +892,81 @@ class RelayBridge(commands.Cog):
         status, payload = await self.tts_service.fail(
             body["job_id"], str(body.get("reason") or ""))
         return web.json_response(payload, status=status)
+
+    async def _post_tts_ack(self, channel_id: str, event_id: str) -> str:
+        channel = self.bot.get_channel(int(channel_id))
+        if channel is None:
+            channel = await self.bot.fetch_channel(int(channel_id))
+        try:
+            target = await channel.fetch_message(int(event_id))
+            sent = await target.reply(content="🔊 読み上げを生成しています…")
+        except (discord.HTTPException, ValueError, AttributeError):
+            sent = await channel.send("🔊 読み上げを生成しています…")
+        return str(sent.id)
+
+    async def _handle_tts_enqueue(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        if not self.tts_enabled:
+            return web.json_response({"error": "tts disabled"}, status=503)
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "invalid json"}, status=400)
+        event_id = str(body.get("event_id") or "")
+        channel_id = str(body.get("channel_id") or "")
+        if not event_id.isdigit() or not channel_id.isdigit():
+            return web.json_response(
+                {"error": "event_id and channel_id are required"}, status=400)
+        existing = await self.tts_queue.get(event_id)
+        if existing is not None:
+            return web.json_response({
+                "ok": True,
+                "job_id": event_id,
+                "message_id": str(existing.get("message_id") or ""),
+                "duplicate": True,
+            })
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return web.json_response({"error": "text is required"}, status=400)
+        if len(text) > TTS_MAX_TEXT_CHARS:
+            return web.json_response(
+                {"error": f"text too long (max {TTS_MAX_TEXT_CHARS})"},
+                status=400)
+        raw_style = body.get("style_id", TTS_DEFAULT_STYLE_ID)
+        if isinstance(raw_style, bool):
+            return web.json_response({"error": "invalid style_id"}, status=400)
+        try:
+            style = int(raw_style)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "invalid style_id"}, status=400)
+        if not 0 <= style <= TTS_MAX_STYLE_ID:
+            return web.json_response({"error": "invalid style_id"}, status=400)
+        available = self.tts_models.reported_styles()
+        if available is None:
+            available = list(TTS_FALLBACK_STYLE_IDS)
+        if style not in available:
+            return web.json_response({
+                "error": "style unavailable",
+                "styles": available,
+            }, status=400)
+        try:
+            ack_id = await self._post_tts_ack(channel_id, event_id)
+        except Exception:
+            LOGGER.exception("読み上げ生成中メッセージの投稿に失敗しました")
+            ack_id = event_id
+        await self.tts_queue.enqueue({
+            "job_id": event_id,
+            "guild_id": str(body.get("guild_id") or ""),
+            "channel_id": channel_id,
+            "message_id": ack_id,
+            "author_id": str(body.get("author_id") or ""),
+            "author": str(body.get("author") or ""),
+            "text": text,
+            "style_id": style,
+            "created_at": datetime.now(JST).isoformat(),
+        })
+        return web.json_response(
+            {"ok": True, "job_id": event_id, "message_id": ack_id})
 
     # ---------- TTSモデル管理ハンドラ ----------
 
