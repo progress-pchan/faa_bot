@@ -18,11 +18,32 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
                              元のメンションへのリプライ形式で投稿し、done にする
   POST /relay/silent         {event_id} 無言判定として done にする
   POST /relay/release        {event_id} 処理失敗時に pending へ戻す
+
+読み上げ（TTS）も同じサーバーで受け渡す。生成はこのVMでは行わず、
+Muse の VM 上の常駐デーモンが VOICEVOX で生成して音声ファイルを戻し、
+このモジュールが Discord へ投稿する。キーはリレーとは別の TTS_KEY を使う
+（連携先Claudeには渡さない、nosuke側VM専用のキー）。
+
+設定（リレーと同じ流儀）:
+  TTS_KEY          TTS用キー（未設定なら読み上げは無効）
+  TTS_QUEUE_PATH   キューの保存先（既定はリポジトリ直下の tts_queue.json）
+
+API（キーは X-Tts-Key ヘッダー。/tts/flag のみ未認証）:
+  GET  /tts/flag             未処理ジョブの有無だけを返す
+  GET  /tts/queue?limit=N    未処理ジョブを返し、processing にする（最大5件）
+  POST /tts/audio            multipart（job_id, file）processing の場合だけ
+                             音声ファイルを元のチャンネルへ投稿し、done にする
+  POST /tts/fail             {job_id, reason?} 生成失敗として failed にし、
+                             チャンネルへ失敗を通知する
+
+Discordコマンド:
+  /tts text:<文章> style:<番号（任意・既定3=ずんだもん ノーマル）>
 """
 from __future__ import annotations
 
 import asyncio
 import hmac
+import io
 import json
 import logging
 import os
@@ -33,7 +54,8 @@ from zoneinfo import ZoneInfo
 
 import discord
 from aiohttp import web
-from discord.ext import commands
+from discord import app_commands
+from discord.ext import commands, tasks
 
 LOGGER = logging.getLogger(__name__)
 JST = ZoneInfo("Asia/Tokyo")
@@ -53,6 +75,17 @@ STATE_PROCESSING = "processing"
 STATE_DONE = "done"
 STATE_FALLBACK_DONE = "fallback_done"
 STATE_FAILED = "failed"
+
+# ---- 読み上げ（TTS） ----
+TTS_QUEUE_FILE_DEFAULT = Path(__file__).parent.parent / "tts_queue.json"
+TTS_MAX_QUEUE_LIMIT = 5       # 1回の取得で渡す最大件数
+TTS_LEASE_SECONDS = 600       # processing のまま放置されたジョブを pending に戻すまでの時間
+TTS_STALE_SECONDS = 300       # pending のまま生成が始まらないジョブを失敗にするまでの時間
+TTS_MAX_TEXT_CHARS = 200      # 読み上げ対象の最大文字数
+TTS_DEFAULT_STYLE_ID = 3      # ずんだもん ノーマル
+TTS_MAX_STYLE_ID = 999
+TTS_MAX_AUDIO_BYTES = 8 * 1024 * 1024   # Discordの添付上限に合わせた受け入れ上限
+TTS_AUDIO_EXTENSIONS = {".ogg", ".opus", ".mp3", ".wav", ".m4a"}
 
 
 def key_matches(provided: str | None, expected: str | None) -> bool:
@@ -232,6 +265,190 @@ class RelayService:
         return 200, {"ok": True}
 
 
+class TtsQueue:
+    """読み上げジョブのキュー。RelayQueue と同じ流儀（JSON永続化・状態遷移）。
+
+    状態: pending → processing → done / failed。
+    生成デーモンが落ちてもリース切れで pending に戻り、ジョブは失われない。
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._items: dict[str, dict] = {}
+        self._lock = asyncio.Lock()
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for item in data.get("items", []):
+            if isinstance(item, dict) and item.get("job_id"):
+                self._items[str(item["job_id"])] = item
+
+    def _save(self):
+        text = json.dumps({"items": list(self._items.values())},
+                          ensure_ascii=False, indent=1)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def has_pending(self) -> bool:
+        return any(item.get("state") == STATE_PENDING
+                   for item in self._items.values())
+
+    async def enqueue(self, item: dict) -> bool:
+        """ジョブを追加する。同じ job_id が既にあれば追加しない（重複排除）。"""
+        job_id = str(item["job_id"])
+        async with self._lock:
+            if job_id in self._items:
+                return False
+            stored = dict(item)
+            stored["state"] = STATE_PENDING
+            stored["enqueued_at"] = time.time()
+            stored["claimed_at"] = None
+            self._items[job_id] = stored
+            self._save()
+            return True
+
+    async def claim(self, limit: int) -> list[dict]:
+        """古い pending から最大 limit 件を processing にして返す（リース切れは戻す）。"""
+        limit = max(1, min(int(limit), TTS_MAX_QUEUE_LIMIT))
+        now = time.time()
+        async with self._lock:
+            for item in self._items.values():
+                if (item.get("state") == STATE_PROCESSING
+                        and item.get("claimed_at")
+                        and now - item["claimed_at"] >= TTS_LEASE_SECONDS):
+                    item["state"] = STATE_PENDING
+                    item["claimed_at"] = None
+            pending = [item for item in self._items.values()
+                       if item.get("state") == STATE_PENDING]
+            pending.sort(key=lambda item: item.get("enqueued_at", 0))
+            claimed = pending[:limit]
+            for item in claimed:
+                item["state"] = STATE_PROCESSING
+                item["claimed_at"] = now
+            if claimed:
+                self._save()
+            return [dict(item) for item in claimed]
+
+    async def get(self, job_id: str) -> dict | None:
+        item = self._items.get(str(job_id))
+        return dict(item) if item is not None else None
+
+    async def _transition(self, job_id: str, from_states, to_state: str,
+                          **fields) -> dict | None:
+        async with self._lock:
+            item = self._items.get(str(job_id))
+            if item is None or item.get("state") not in from_states:
+                return None
+            item["state"] = to_state
+            item.update(fields)
+            self._save()
+            return dict(item)
+
+    async def complete(self, job_id: str, result_message_id: str) -> dict | None:
+        return await self._transition(
+            job_id, {STATE_PROCESSING}, STATE_DONE,
+            result_message_id=str(result_message_id), claimed_at=None)
+
+    async def fail(self, job_id: str, reason: str = "") -> dict | None:
+        return await self._transition(
+            job_id, {STATE_PROCESSING}, STATE_FAILED,
+            reason=str(reason)[:200], claimed_at=None)
+
+    async def release(self, job_id: str) -> dict | None:
+        return await self._transition(
+            job_id, {STATE_PROCESSING}, STATE_PENDING, claimed_at=None)
+
+    async def expire_stale(self, stale_seconds: int = TTS_STALE_SECONDS) -> list[dict]:
+        """pending のまま stale_seconds を過ぎたジョブを failed にして返す。"""
+        now = time.time()
+        expired = []
+        async with self._lock:
+            for item in self._items.values():
+                if (item.get("state") == STATE_PENDING
+                        and now - item.get("enqueued_at", now) >= stale_seconds):
+                    item["state"] = STATE_FAILED
+                    item["reason"] = "timeout"
+                    expired.append(dict(item))
+            if expired:
+                self._save()
+        return expired
+
+
+class TtsService:
+    """TTS APIの本体。投稿処理を差し替えてテストできるようHTTP層と分離する。
+
+    deliver: async (item, filename, data) -> 投稿したメッセージのID（文字列）
+    notify:  async (item, text) -> None（失敗・タイムアウトの通知。ベストエフォート）
+    """
+
+    def __init__(self, queue: TtsQueue, deliver, notify):
+        self.queue = queue
+        self.deliver = deliver
+        self.notify = notify
+
+    async def flag(self) -> dict:
+        return {"pending": self.queue.has_pending()}
+
+    async def fetch_queue(self, limit: int) -> list[dict]:
+        items = await self.queue.claim(limit)
+        return [{
+            "job_id": item["job_id"],
+            "channel_id": item.get("channel_id", ""),
+            "author_id": item.get("author_id", ""),
+            "author": item.get("author", ""),
+            "text": item.get("text", ""),
+            "style_id": item.get("style_id", TTS_DEFAULT_STYLE_ID),
+            "created_at": item.get("created_at", ""),
+        } for item in items]
+
+    async def deliver_audio(self, job_id, filename, data: bytes) -> tuple[int, dict]:
+        if not filename or Path(filename).suffix.lower() not in TTS_AUDIO_EXTENSIONS:
+            return 400, {"error": "unsupported audio file"}
+        if not data:
+            return 400, {"error": "empty audio"}
+        if len(data) > TTS_MAX_AUDIO_BYTES:
+            return 413, {"error": "audio too large"}
+        item = await self.queue.get(str(job_id))
+        if item is None:
+            return 404, {"error": "unknown job_id"}
+        if item.get("state") != STATE_PROCESSING:
+            return 409, {"error": "not processing", "state": item.get("state")}
+        try:
+            result_id = await self.deliver(item, Path(filename).name, data)
+        except Exception:
+            LOGGER.exception("読み上げ音声の投稿に失敗しました (job_id=%s)", job_id)
+            return 502, {"error": "failed to post"}
+        await self.queue.complete(str(job_id), result_id)
+        return 200, {"ok": True, "message_id": str(result_id)}
+
+    async def fail(self, job_id, reason: str = "") -> tuple[int, dict]:
+        item = await self.queue.get(str(job_id))
+        if item is None:
+            return 404, {"error": "unknown job_id"}
+        if await self.queue.fail(str(job_id), reason) is None:
+            return 409, {"error": "not processing", "state": item.get("state")}
+        await self._notify_safely(item, "読み上げの生成に失敗しました。")
+        return 200, {"ok": True}
+
+    async def expire_stale(self) -> list[dict]:
+        expired = await self.queue.expire_stale()
+        for item in expired:
+            await self._notify_safely(
+                item, "読み上げの生成がタイムアウトしました（生成サーバーが応答しません）。")
+        return expired
+
+    async def _notify_safely(self, item: dict, text: str):
+        try:
+            await self.notify(item, text)
+        except Exception:
+            LOGGER.debug("読み上げの通知に失敗しました", exc_info=True)
+
+
 class RelayBridge(commands.Cog):
     """キューの保持とリレーAPIの公開、Discordへの投稿を担う Cog。"""
 
@@ -251,35 +468,56 @@ class RelayBridge(commands.Cog):
         queue_path = setting("RELAY_QUEUE_PATH", str(QUEUE_FILE_DEFAULT))
         self.queue = RelayQueue(queue_path)
         self.service = RelayService(self.queue, self._post_reply)
+        self.tts_key = setting("TTS_KEY").strip()
+        tts_queue_path = setting("TTS_QUEUE_PATH", str(TTS_QUEUE_FILE_DEFAULT))
+        self.tts_queue = TtsQueue(tts_queue_path)
+        self.tts_service = TtsService(self.tts_queue, self._post_audio,
+                                      self._post_notice)
         self.enabled = False
+        self.tts_enabled = False
         self._runner: web.AppRunner | None = None
         self._flag_cache: tuple[float, bool] = (0.0, False)
         self._flag_hits: dict[str, list[float]] = {}
+        self._tts_flag_cache: tuple[float, bool] = (0.0, False)
+        self._tts_flag_hits: dict[str, list[float]] = {}
 
     async def cog_load(self):
-        if not self.key:
-            LOGGER.info("RELAY_KEY が未設定のため、リレーは無効です")
+        if not self.key and not self.tts_key:
+            LOGGER.info("RELAY_KEY / TTS_KEY が未設定のため、ブリッジは無効です")
             return
-        app = web.Application()
-        app.router.add_get("/relay/flag", self._handle_flag)
-        app.router.add_get("/relay/queue", self._handle_queue)
-        app.router.add_post("/relay/reply", self._handle_reply)
-        app.router.add_post("/relay/silent", self._handle_silent)
-        app.router.add_post("/relay/release", self._handle_release)
+        app = web.Application(client_max_size=TTS_MAX_AUDIO_BYTES + 1024 * 1024)
+        if self.key:
+            app.router.add_get("/relay/flag", self._handle_flag)
+            app.router.add_get("/relay/queue", self._handle_queue)
+            app.router.add_post("/relay/reply", self._handle_reply)
+            app.router.add_post("/relay/silent", self._handle_silent)
+            app.router.add_post("/relay/release", self._handle_release)
+        if self.tts_key:
+            app.router.add_get("/tts/flag", self._handle_tts_flag)
+            app.router.add_get("/tts/queue", self._handle_tts_queue)
+            app.router.add_post("/tts/audio", self._handle_tts_audio)
+            app.router.add_post("/tts/fail", self._handle_tts_fail)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         try:
             await web.TCPSite(self._runner, "0.0.0.0", self.port).start()
         except OSError:
-            LOGGER.exception("リレーAPIのポート %s を開けませんでした", self.port)
+            LOGGER.exception("ブリッジAPIのポート %s を開けませんでした", self.port)
             await self._runner.cleanup()
             self._runner = None
             return
-        self.enabled = True
-        LOGGER.info("リレーAPIを開始しました (port=%s)", self.port)
+        self.enabled = bool(self.key)
+        self.tts_enabled = bool(self.tts_key)
+        if self.tts_enabled:
+            self._tts_stale_loop.start()
+        LOGGER.info("ブリッジAPIを開始しました (port=%s, relay=%s, tts=%s)",
+                    self.port, self.enabled, self.tts_enabled)
 
     async def cog_unload(self):
         self.enabled = False
+        self.tts_enabled = False
+        if self._tts_stale_loop.is_running():
+            self._tts_stale_loop.cancel()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -396,6 +634,152 @@ class RelayBridge(commands.Cog):
         if body is None or not body.get("event_id"):
             return web.json_response({"error": "event_id is required"}, status=400)
         status, payload = await self.service.release(body["event_id"])
+        return web.json_response(payload, status=status)
+
+
+    # ---------- 読み上げ（TTS） ----------
+
+    @app_commands.command(
+        name="tts",
+        description="文章を音声ファイルに変換して投稿します（VOICEVOX・生成は少し時間がかかります）")
+    @app_commands.describe(text="読み上げる文章（200文字まで）",
+                           style="声のスタイル番号（任意。既定は 3=ずんだもん ノーマル）")
+    async def tts(self, interaction: discord.Interaction, text: str,
+                  style: int = TTS_DEFAULT_STYLE_ID):
+        if not self.tts_enabled:
+            await interaction.response.send_message(
+                "読み上げは現在無効です。", ephemeral=True)
+            return
+        text = (text or "").strip()
+        if not text:
+            await interaction.response.send_message(
+                "文章が空です。", ephemeral=True)
+            return
+        if len(text) > TTS_MAX_TEXT_CHARS:
+            await interaction.response.send_message(
+                f"文章が長すぎます（{TTS_MAX_TEXT_CHARS}文字まで）。", ephemeral=True)
+            return
+        if not 0 <= style <= TTS_MAX_STYLE_ID:
+            await interaction.response.send_message(
+                "スタイル番号が範囲外です。", ephemeral=True)
+            return
+        await interaction.response.defer()
+        ack = await interaction.followup.send("🔊 読み上げを生成しています…")
+        await self.tts_queue.enqueue({
+            "job_id": str(interaction.id),
+            "guild_id": str(interaction.guild_id or ""),
+            "channel_id": str(interaction.channel_id or ""),
+            "message_id": str(ack.id),
+            "author_id": str(interaction.user.id),
+            "author": interaction.user.display_name,
+            "text": text,
+            "style_id": int(style),
+            "created_at": datetime.now(JST).isoformat(),
+        })
+
+    @tasks.loop(seconds=60)
+    async def _tts_stale_loop(self):
+        await self.tts_service.expire_stale()
+
+    async def _post_audio(self, item: dict, filename: str, data: bytes) -> str:
+        channel = self.bot.get_channel(int(item["channel_id"]))
+        if channel is None:
+            channel = await self.bot.fetch_channel(int(item["channel_id"]))
+        file = discord.File(io.BytesIO(data), filename=filename)
+        target_id = item.get("message_id")
+        if target_id:
+            try:
+                target = await channel.fetch_message(int(target_id))
+                sent = await target.reply(file=file)
+                return str(sent.id)
+            except (discord.HTTPException, ValueError):
+                pass  # 返信先が消えている場合は通常投稿に切り替える
+        sent = await channel.send(file=file)
+        return str(sent.id)
+
+    async def _post_notice(self, item: dict, text: str):
+        channel = self.bot.get_channel(int(item["channel_id"]))
+        if channel is None:
+            channel = await self.bot.fetch_channel(int(item["channel_id"]))
+        target_id = item.get("message_id")
+        if target_id:
+            try:
+                target = await channel.fetch_message(int(target_id))
+                await target.reply(content=text)
+                return
+            except (discord.HTTPException, ValueError):
+                pass
+        await channel.send(text)
+
+    # ---------- TTS HTTPハンドラ ----------
+
+    def _tts_authorized(self, request: web.Request) -> bool:
+        return key_matches(request.headers.get("X-Tts-Key"), self.tts_key)
+
+    async def _handle_tts_flag(self, request: web.Request) -> web.Response:
+        now = time.monotonic()
+        ip = request.remote or "?"
+        hits = [t for t in self._tts_flag_hits.get(ip, []) if now - t < 60]
+        if len(hits) >= FLAG_RATE_LIMIT:
+            return web.json_response({"error": "rate limited"}, status=429)
+        hits.append(now)
+        self._tts_flag_hits[ip] = hits
+        cached_at, value = self._tts_flag_cache
+        if now - cached_at >= FLAG_CACHE_SECONDS:
+            value = self.tts_queue.has_pending()
+            self._tts_flag_cache = (now, value)
+        return web.json_response({"pending": value})
+
+    async def _handle_tts_queue(self, request: web.Request) -> web.Response:
+        if not self._tts_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            limit = int(request.query.get("limit", TTS_MAX_QUEUE_LIMIT))
+        except ValueError:
+            limit = TTS_MAX_QUEUE_LIMIT
+        return web.json_response(await self.tts_service.fetch_queue(limit))
+
+    async def _handle_tts_audio(self, request: web.Request) -> web.Response:
+        if not self._tts_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        job_id = None
+        filename = None
+        data = b""
+        try:
+            reader = await request.multipart()
+            async for part in reader:
+                if part.name == "job_id":
+                    job_id = await part.text()
+                elif part.name == "file":
+                    filename = part.filename
+                    chunks = []
+                    size = 0
+                    while True:
+                        chunk = await part.read_chunk(64 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > TTS_MAX_AUDIO_BYTES:
+                            return web.json_response(
+                                {"error": "audio too large"}, status=413)
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+        except Exception:
+            return web.json_response({"error": "invalid multipart"}, status=400)
+        if not job_id:
+            return web.json_response({"error": "job_id is required"}, status=400)
+        status, payload = await self.tts_service.deliver_audio(
+            job_id, filename, data)
+        return web.json_response(payload, status=status)
+
+    async def _handle_tts_fail(self, request: web.Request) -> web.Response:
+        if not self._tts_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None or not body.get("job_id"):
+            return web.json_response({"error": "job_id is required"}, status=400)
+        status, payload = await self.tts_service.fail(
+            body["job_id"], str(body.get("reason") or ""))
         return web.json_response(payload, status=status)
 
 
