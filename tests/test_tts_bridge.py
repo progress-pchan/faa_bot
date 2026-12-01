@@ -12,10 +12,7 @@ from cogs.relay_bridge import (
     TtsModelStore,
     TtsQueue,
     TtsService,
-    TtsUserPrefs,
-    resolve_style,
     valid_model_names,
-    valid_speed_pitch,
 )
 
 
@@ -193,18 +190,6 @@ class TtsServiceTests(unittest.IsolatedAsyncioTestCase):
         item = await self.queue.get("100")
         self.assertEqual(item["state"], "processing")
 
-    async def test_fetch_queue_includes_speed_and_pitch(self):
-        await self.queue.enqueue(make_job(speed=1.5, pitch=0.05))
-        items = await self.service.fetch_queue(1)
-        self.assertEqual(items[0]["speed"], 1.5)
-        self.assertEqual(items[0]["pitch"], 0.05)
-
-    async def test_fetch_queue_speed_pitch_defaults(self):
-        await self.queue.enqueue(make_job())
-        items = await self.service.fetch_queue(1)
-        self.assertEqual(items[0]["speed"], 1.0)
-        self.assertEqual(items[0]["pitch"], 0.0)
-
     async def test_fail_marks_failed_and_notifies(self):
         await self._claimed_job()
         status, _ = await self.service.fail("100", "style not loaded")
@@ -233,7 +218,6 @@ class TtsHandlerAuthTests(unittest.IsolatedAsyncioTestCase):
             "TTS_KEY": "tts-secret",
             "TTS_QUEUE_PATH": str(Path(self.tmp.name) / "tts_queue.json"),
             "TTS_MODELS_PATH": str(Path(self.tmp.name) / "tts_models.json"),
-            "TTS_PREFS_PATH": str(Path(self.tmp.name) / "tts_user_prefs.json"),
             "RELAY_QUEUE_PATH": str(Path(self.tmp.name) / "relay_queue.json"),
         })
         self.cog = RelayBridge(bot)
@@ -285,7 +269,6 @@ class TtsModelTests(unittest.IsolatedAsyncioTestCase):
             "TTS_KEY": "tts-secret",
             "TTS_QUEUE_PATH": str(Path(self.tmp.name) / "tts_queue.json"),
             "TTS_MODELS_PATH": str(Path(self.tmp.name) / "tts_models.json"),
-            "TTS_PREFS_PATH": str(Path(self.tmp.name) / "tts_user_prefs.json"),
             "RELAY_QUEUE_PATH": str(Path(self.tmp.name) / "relay_queue.json"),
         })
         self.cog = RelayBridge(bot)
@@ -346,48 +329,6 @@ class TtsModelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
         response = await self.cog._handle_tts_models_get(FakeRequest())
         self.assertEqual(response.status, 401)
-
-
-class TtsOptionsTests(unittest.TestCase):
-    def test_resolve_style_priority(self):
-        self.assertEqual(resolve_style(3, 10), 3)      # 明示指定が最優先
-        self.assertEqual(resolve_style(None, 3), 3)    # 次にユーザーの既定
-        self.assertEqual(resolve_style(None, None), 10)  # 最後に全体の既定（雨晴はう）
-
-    def test_valid_speed_pitch(self):
-        self.assertTrue(valid_speed_pitch(1.0, 0.0))
-        self.assertTrue(valid_speed_pitch(0.5, -0.15))
-        self.assertTrue(valid_speed_pitch(2.0, 0.15))
-        self.assertFalse(valid_speed_pitch(0.4, 0.0))
-        self.assertFalse(valid_speed_pitch(2.1, 0.0))
-        self.assertFalse(valid_speed_pitch(1.0, 0.16))
-        self.assertFalse(valid_speed_pitch(1.0, -0.16))
-        self.assertFalse(valid_speed_pitch("x", 0.0))
-        self.assertFalse(valid_speed_pitch(None, 0.0))
-
-
-class TtsUserPrefsTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = TemporaryDirectory()
-        self.path = Path(self.tmp.name) / "tts_user_prefs.json"
-        self.prefs = TtsUserPrefs(self.path)
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_set_get_and_persistence(self):
-        self.assertIsNone(self.prefs.get(42))
-        self.prefs.set(42, 3)
-        self.assertEqual(self.prefs.get(42), 3)
-        self.assertEqual(self.prefs.get("42"), 3)
-        other = TtsUserPrefs(self.path)
-        self.assertEqual(other.get(42), 3)
-
-    def test_users_are_independent(self):
-        self.prefs.set(1, 3)
-        self.prefs.set(2, 10)
-        self.assertEqual(self.prefs.get(1), 3)
-        self.assertEqual(self.prefs.get(2), 10)
 
 
 if __name__ == "__main__":
