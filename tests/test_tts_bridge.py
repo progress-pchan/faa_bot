@@ -9,8 +9,10 @@ from unittest.mock import AsyncMock
 from cogs.relay_bridge import (
     TTS_MAX_AUDIO_BYTES,
     RelayBridge,
+    TtsModelStore,
     TtsQueue,
     TtsService,
+    valid_model_names,
 )
 
 
@@ -212,8 +214,10 @@ class TtsHandlerAuthTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
         bot = SimpleNamespace(config={
+            "RELAY_KEY": "relay-secret",
             "TTS_KEY": "tts-secret",
             "TTS_QUEUE_PATH": str(Path(self.tmp.name) / "tts_queue.json"),
+            "TTS_MODELS_PATH": str(Path(self.tmp.name) / "tts_models.json"),
             "RELAY_QUEUE_PATH": str(Path(self.tmp.name) / "relay_queue.json"),
         })
         self.cog = RelayBridge(bot)
@@ -242,6 +246,89 @@ class TtsHandlerAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         jobs = json.loads(response.text)
         self.assertEqual(jobs[0]["text"], "こんにちは")
+
+
+class FakeRequest:
+    def __init__(self, headers=None, body=None, query=None):
+        self.headers = headers or {}
+        self.query = query or {}
+        self.remote = "127.0.0.1"
+        self._body = body
+
+    async def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+
+class TtsModelTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        bot = SimpleNamespace(config={
+            "RELAY_KEY": "relay-secret",
+            "TTS_KEY": "tts-secret",
+            "TTS_QUEUE_PATH": str(Path(self.tmp.name) / "tts_queue.json"),
+            "TTS_MODELS_PATH": str(Path(self.tmp.name) / "tts_models.json"),
+            "RELAY_QUEUE_PATH": str(Path(self.tmp.name) / "relay_queue.json"),
+        })
+        self.cog = RelayBridge(bot)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_valid_model_names(self):
+        self.assertEqual(valid_model_names(["0.vvm", "3.vvm", "0.vvm"]),
+                         ["0.vvm", "3.vvm"])
+        self.assertEqual(valid_model_names([]), [])
+        self.assertIsNone(valid_model_names(["../evil.vvm"]))
+        self.assertIsNone(valid_model_names(["0.exe"]))
+        self.assertIsNone(valid_model_names("0.vvm"))
+        self.assertIsNone(valid_model_names(["0.vvm"] * 30))
+
+    def test_store_defaults_and_persistence(self):
+        store = self.cog.tts_models
+        self.assertEqual(store.snapshot()["desired"], ["0.vvm"])
+        self.assertIsNone(store.reported_styles())
+        store.set_desired(["0.vvm", "5.vvm"])
+        store.set_reported(["0.vvm"], [3, 10, 1], "")
+        other = TtsModelStore(store.path)
+        self.assertEqual(other.snapshot()["desired"], ["0.vvm", "5.vvm"])
+        self.assertEqual(other.reported_styles(), [1, 3, 10])
+
+    async def test_desired_requires_relay_key(self):
+        body = {"models": ["1.vvm"]}
+        ng = await self.cog._handle_tts_models_desired(
+            FakeRequest(headers={"X-Tts-Key": "tts-secret"}, body=body))
+        self.assertEqual(ng.status, 401)
+        ok = await self.cog._handle_tts_models_desired(
+            FakeRequest(headers={"X-Relay-Key": "relay-secret"}, body=body))
+        self.assertEqual(ok.status, 200)
+        self.assertEqual(self.cog.tts_models.snapshot()["desired"], ["1.vvm"])
+
+    async def test_desired_rejects_invalid_names(self):
+        response = await self.cog._handle_tts_models_desired(FakeRequest(
+            headers={"X-Relay-Key": "relay-secret"},
+            body={"models": ["../../etc/passwd"]}))
+        self.assertEqual(response.status, 400)
+
+    async def test_report_requires_tts_key(self):
+        body = {"installed": ["0.vvm"], "styles": [3, 10]}
+        ng = await self.cog._handle_tts_models_report(
+            FakeRequest(headers={"X-Relay-Key": "relay-secret"}, body=body))
+        self.assertEqual(ng.status, 401)
+        ok = await self.cog._handle_tts_models_report(
+            FakeRequest(headers={"X-Tts-Key": "tts-secret"}, body=body))
+        self.assertEqual(ok.status, 200)
+        self.assertEqual(self.cog.tts_models.reported_styles(), [3, 10])
+
+    async def test_models_get_allows_either_key(self):
+        for headers in ({"X-Relay-Key": "relay-secret"},
+                        {"X-Tts-Key": "tts-secret"}):
+            response = await self.cog._handle_tts_models_get(
+                FakeRequest(headers=headers))
+            self.assertEqual(response.status, 200)
+        response = await self.cog._handle_tts_models_get(FakeRequest())
+        self.assertEqual(response.status, 401)
 
 
 if __name__ == "__main__":
