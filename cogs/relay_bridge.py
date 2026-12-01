@@ -28,6 +28,7 @@ Muse の VM 上の常駐デーモンが VOICEVOX で生成して音声ファイ�
   TTS_KEY          TTS用キー（未設定なら読み上げは無効）
   TTS_QUEUE_PATH   キューの保存先（既定はリポジトリ直下の tts_queue.json）
   TTS_MODELS_PATH  モデル管理の保存先（既定はリポジトリ直下の tts_models.json）
+  TTS_PREFS_PATH   ユーザー別既定声の保存先（既定はリポジトリ直下の tts_user_prefs.json）
 
 API（キーは X-Tts-Key ヘッダー。/tts/flag のみ未認証）:
   GET  /tts/flag             未処理ジョブの有無だけを返す
@@ -47,7 +48,10 @@ API（キーは X-Tts-Key ヘッダー。/tts/flag のみ未認証）:
   POST /tts/models/report    {installed, styles, error?} デーモンの状態報告（TTS_KEY のみ）
 
 Discordコマンド:
-  /tts text:<文章> style:<番号（任意・既定10=雨晴はう ノーマル）>
+  /tts text:<文章> style:<番号（任意）> speed:<話速（任意）> pitch:<高さ（任意）>
+       style を省略すると、そのユーザーの既定（/tts-default で設定、未設定なら
+       10=雨晴はう ノーマル）を使う
+  /tts-default style:<番号>  自分の既定の声を設定する
 """
 from __future__ import annotations
 
@@ -92,8 +96,11 @@ TTS_QUEUE_FILE_DEFAULT = Path(__file__).parent.parent / "tts_queue.json"
 TTS_MAX_QUEUE_LIMIT = 5       # 1回の取得で渡す最大件数
 TTS_LEASE_SECONDS = 600       # processing のまま放置されたジョブを pending に戻すまでの時間
 TTS_STALE_SECONDS = 300       # pending のまま生成が始まらないジョブを失敗にするまでの時間
-TTS_MAX_TEXT_CHARS = 200      # 読み上げ対象の最大文字数
+TTS_MAX_TEXT_CHARS = 500      # 読み上げ対象の最大文字数
 TTS_DEFAULT_STYLE_ID = 10     # 雨晴はう ノーマル
+TTS_SPEED_MIN, TTS_SPEED_MAX = 0.5, 2.0     # 話速の指定範囲
+TTS_PITCH_MIN, TTS_PITCH_MAX = -0.15, 0.15  # 声の高さの指定範囲
+TTS_PREFS_FILE_DEFAULT = Path(__file__).parent.parent / "tts_user_prefs.json"
 TTS_FALLBACK_STYLE_IDS = (1, 3, 5, 7, 10)  # デーモン未報告時に使えるスタイル（ずんだもん全種＋雨晴はう）
 TTS_MAX_STYLE_ID = 999
 TTS_MODELS_FILE_DEFAULT = Path(__file__).parent.parent / "tts_models.json"
@@ -418,6 +425,8 @@ class TtsService:
             "author": item.get("author", ""),
             "text": item.get("text", ""),
             "style_id": item.get("style_id", TTS_DEFAULT_STYLE_ID),
+            "speed": float(item.get("speed", 1.0)),
+            "pitch": float(item.get("pitch", 0.0)),
             "created_at": item.get("created_at", ""),
         } for item in items]
 
@@ -539,6 +548,60 @@ class TtsModelStore:
         return [int(s) for s in styles] if isinstance(styles, list) else None
 
 
+def resolve_style(explicit, user_default) -> int:
+    """使うスタイル番号を決める。明示指定 > ユーザーの既定 > 全体の既定。"""
+    if explicit is not None:
+        return int(explicit)
+    if user_default is not None:
+        return int(user_default)
+    return TTS_DEFAULT_STYLE_ID
+
+
+def valid_speed_pitch(speed, pitch) -> bool:
+    """話速・声の高さが指定範囲内か。"""
+    try:
+        return (TTS_SPEED_MIN <= float(speed) <= TTS_SPEED_MAX
+                and TTS_PITCH_MIN <= float(pitch) <= TTS_PITCH_MAX)
+    except (TypeError, ValueError):
+        return False
+
+
+class TtsUserPrefs:
+    """ユーザーごとの既定スタイル。JSONファイルに保存する。"""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._styles: dict[str, int] = {}
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        styles = data.get("styles")
+        if isinstance(styles, dict):
+            for user_id, style_id in styles.items():
+                try:
+                    self._styles[str(user_id)] = int(style_id)
+                except (TypeError, ValueError):
+                    continue
+
+    def _save(self):
+        text = json.dumps({"styles": self._styles}, ensure_ascii=False, indent=1)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def get(self, user_id) -> int | None:
+        return self._styles.get(str(user_id))
+
+    def set(self, user_id, style_id: int) -> int:
+        self._styles[str(user_id)] = int(style_id)
+        self._save()
+        return int(style_id)
+
+
 class RelayBridge(commands.Cog):
     """キューの保持とリレーAPIの公開、Discordへの投稿を担う Cog。"""
 
@@ -565,6 +628,8 @@ class RelayBridge(commands.Cog):
                                       self._post_notice)
         tts_models_path = setting("TTS_MODELS_PATH", str(TTS_MODELS_FILE_DEFAULT))
         self.tts_models = TtsModelStore(tts_models_path)
+        tts_prefs_path = setting("TTS_PREFS_PATH", str(TTS_PREFS_FILE_DEFAULT))
+        self.tts_prefs = TtsUserPrefs(tts_prefs_path)
         self.enabled = False
         self.tts_enabled = False
         self._runner: web.AppRunner | None = None
@@ -736,13 +801,22 @@ class RelayBridge(commands.Cog):
 
     # ---------- 読み上げ（TTS） ----------
 
+    def _available_styles(self) -> list[int]:
+        """現在使えるスタイル番号。デーモンの報告があればそれ、無ければ当初の組。"""
+        reported = self.tts_models.reported_styles()
+        return reported if reported is not None else list(TTS_FALLBACK_STYLE_IDS)
+
     @app_commands.command(
         name="tts",
         description="文章を音声ファイルに変換して投稿します（VOICEVOX・生成は少し時間がかかります）")
-    @app_commands.describe(text="読み上げる文章（200文字まで）",
-                           style="声のスタイル番号（任意。既定は 10=雨晴はう ノーマル）")
+    @app_commands.describe(
+        text="読み上げる文章（500文字まで）",
+        style="声のスタイル番号（任意。省略時は自分の既定、未設定なら 10=雨晴はう ノーマル）",
+        speed="話速 0.5〜2.0（任意・既定 1.0）",
+        pitch="声の高さ -0.15〜0.15（任意・既定 0.0）")
     async def tts(self, interaction: discord.Interaction, text: str,
-                  style: int = TTS_DEFAULT_STYLE_ID):
+                  style: int | None = None, speed: float = 1.0,
+                  pitch: float = 0.0):
         if not self.tts_enabled:
             await interaction.response.send_message(
                 "読み上げは現在無効です。", ephemeral=True)
@@ -756,13 +830,18 @@ class RelayBridge(commands.Cog):
             await interaction.response.send_message(
                 f"文章が長すぎます（{TTS_MAX_TEXT_CHARS}文字まで）。", ephemeral=True)
             return
+        if not valid_speed_pitch(speed, pitch):
+            await interaction.response.send_message(
+                f"話速は {TTS_SPEED_MIN}〜{TTS_SPEED_MAX}、声の高さは "
+                f"{TTS_PITCH_MIN}〜{TTS_PITCH_MAX} で指定してください。",
+                ephemeral=True)
+            return
+        style = resolve_style(style, self.tts_prefs.get(interaction.user.id))
         if not 0 <= style <= TTS_MAX_STYLE_ID:
             await interaction.response.send_message(
                 "スタイル番号が範囲外です。", ephemeral=True)
             return
-        available = self.tts_models.reported_styles()
-        if available is None:
-            available = list(TTS_FALLBACK_STYLE_IDS)
+        available = self._available_styles()
         if style not in available:
             await interaction.response.send_message(
                 f"その声は現在使えません（使えるスタイル: {', '.join(str(s) for s in available)}）。",
@@ -779,8 +858,29 @@ class RelayBridge(commands.Cog):
             "author": interaction.user.display_name,
             "text": text,
             "style_id": int(style),
+            "speed": float(speed),
+            "pitch": float(pitch),
             "created_at": datetime.now(JST).isoformat(),
         })
+
+    @app_commands.command(
+        name="tts-default",
+        description="読み上げ（/tts）で自分の既定にする声を設定します")
+    @app_commands.describe(style="声のスタイル番号")
+    async def tts_default(self, interaction: discord.Interaction, style: int):
+        if not self.tts_enabled:
+            await interaction.response.send_message(
+                "読み上げは現在無効です。", ephemeral=True)
+            return
+        available = self._available_styles()
+        if style not in available:
+            await interaction.response.send_message(
+                f"その声は現在使えません（使えるスタイル: {', '.join(str(s) for s in available)}）。",
+                ephemeral=True)
+            return
+        self.tts_prefs.set(interaction.user.id, style)
+        await interaction.response.send_message(
+            f"既定の声をスタイル {style} に設定しました。", ephemeral=True)
 
     @tasks.loop(seconds=60)
     async def _tts_stale_loop(self):
