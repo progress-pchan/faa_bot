@@ -27,6 +27,7 @@ Muse の VM 上の常駐デーモンが VOICEVOX で生成して音声ファイ�
 設定（リレーと同じ流儀）:
   TTS_KEY          TTS用キー（未設定なら読み上げは無効）
   TTS_QUEUE_PATH   キューの保存先（既定はリポジトリ直下の tts_queue.json）
+  TTS_MODELS_PATH  モデル管理の保存先（既定はリポジトリ直下の tts_models.json）
 
 API（キーは X-Tts-Key ヘッダー。/tts/flag のみ未認証）:
   GET  /tts/flag             未処理ジョブの有無だけを返す
@@ -36,8 +37,17 @@ API（キーは X-Tts-Key ヘッダー。/tts/flag のみ未認証）:
   POST /tts/fail             {job_id, reason?} 生成失敗として failed にし、
                              チャンネルへ失敗を通知する
 
+モデル管理（インストールする音声モデルの変更）も同じサーバーで行う。
+「希望するモデル一覧（desired）」は連携先Claudeが RELAY_KEY で設定し、
+生成デーモンが TTS_KEY で取得して自分のVMへダウンロード/削除し、
+実際に読み込めたモデルとスタイルを報告（report）する。
+
+  GET  /tts/models           desired と最新の report を返す（RELAY_KEY / TTS_KEY のどちらでも可）
+  POST /tts/models/desired   {models: ["0.vvm", ...]} desired を置き換える（RELAY_KEY のみ）
+  POST /tts/models/report    {installed, styles, error?} デーモンの状態報告（TTS_KEY のみ）
+
 Discordコマンド:
-  /tts text:<文章> style:<番号（任意・既定3=ずんだもん ノーマル）>
+  /tts text:<文章> style:<番号（任意・既定10=雨晴はう ノーマル）>
 """
 from __future__ import annotations
 
@@ -47,6 +57,7 @@ import io
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -82,8 +93,12 @@ TTS_MAX_QUEUE_LIMIT = 5       # 1回の取得で渡す最大件数
 TTS_LEASE_SECONDS = 600       # processing のまま放置されたジョブを pending に戻すまでの時間
 TTS_STALE_SECONDS = 300       # pending のまま生成が始まらないジョブを失敗にするまでの時間
 TTS_MAX_TEXT_CHARS = 200      # 読み上げ対象の最大文字数
-TTS_DEFAULT_STYLE_ID = 3      # ずんだもん ノーマル
+TTS_DEFAULT_STYLE_ID = 10     # 雨晴はう ノーマル
+TTS_FALLBACK_STYLE_IDS = (1, 3, 5, 7, 10)  # デーモン未報告時に使えるスタイル（ずんだもん全種＋雨晴はう）
 TTS_MAX_STYLE_ID = 999
+TTS_MODELS_FILE_DEFAULT = Path(__file__).parent.parent / "tts_models.json"
+TTS_MAX_MODELS = 29           # voicevox_vvm 0.17.1 の全モデル数
+_MODEL_NAME_RE = re.compile(r"^(n0|s0|[0-9]{1,2})\.vvm$")
 TTS_MAX_AUDIO_BYTES = 8 * 1024 * 1024   # Discordの添付上限に合わせた受け入れ上限
 TTS_AUDIO_EXTENSIONS = {".ogg", ".opus", ".mp3", ".wav", ".m4a"}
 
@@ -449,6 +464,81 @@ class TtsService:
             LOGGER.debug("読み上げの通知に失敗しました", exc_info=True)
 
 
+def valid_model_names(models) -> list[str] | None:
+    """desired として受け付けるモデル名一覧を検証し、正規化して返す。不正なら None。
+
+    受け付けるのは voicevox_vvm の配布名（0.vvm 〜 26.vvm、n0.vvm、s0.vvm）だけ。
+    生成デーモンはこの一覧の名前しかダウンロードしない。
+    """
+    if not isinstance(models, list) or len(models) > TTS_MAX_MODELS:
+        return None
+    cleaned = []
+    for name in models:
+        if not isinstance(name, str) or not _MODEL_NAME_RE.match(name):
+            return None
+        if name not in cleaned:
+            cleaned.append(name)
+    return cleaned
+
+
+class TtsModelStore:
+    """読み上げモデルの「希望一覧（desired）」とデーモンの「報告（reported）」。
+
+    desired は連携先Claudeが設定し、生成デーモンが取得して自分のVMの
+    モデル置き場をそれに合わせ、読み込めたモデルとスタイルを reported に返す。
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._desired: list[str] = ["0.vvm"]
+        self._reported: dict | None = None
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        desired = valid_model_names(data.get("desired"))
+        if desired is not None:
+            self._desired = desired
+        reported = data.get("reported")
+        if isinstance(reported, dict):
+            self._reported = reported
+
+    def _save(self):
+        text = json.dumps({"desired": self._desired, "reported": self._reported},
+                          ensure_ascii=False, indent=1)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def snapshot(self) -> dict:
+        return {"desired": list(self._desired), "reported": self._reported}
+
+    def set_desired(self, models: list[str]) -> list[str]:
+        self._desired = list(models)
+        self._save()
+        return list(self._desired)
+
+    def set_reported(self, installed, styles, error: str = "") -> dict:
+        self._reported = {
+            "installed": [str(m) for m in installed],
+            "styles": sorted({int(s) for s in styles}),
+            "error": str(error)[:200],
+            "updated_at": datetime.now(JST).isoformat(),
+        }
+        self._save()
+        return dict(self._reported)
+
+    def reported_styles(self) -> list[int] | None:
+        """デーモンが報告した利用可能スタイル。未報告なら None。"""
+        if not self._reported:
+            return None
+        styles = self._reported.get("styles")
+        return [int(s) for s in styles] if isinstance(styles, list) else None
+
+
 class RelayBridge(commands.Cog):
     """キューの保持とリレーAPIの公開、Discordへの投稿を担う Cog。"""
 
@@ -473,6 +563,8 @@ class RelayBridge(commands.Cog):
         self.tts_queue = TtsQueue(tts_queue_path)
         self.tts_service = TtsService(self.tts_queue, self._post_audio,
                                       self._post_notice)
+        tts_models_path = setting("TTS_MODELS_PATH", str(TTS_MODELS_FILE_DEFAULT))
+        self.tts_models = TtsModelStore(tts_models_path)
         self.enabled = False
         self.tts_enabled = False
         self._runner: web.AppRunner | None = None
@@ -497,6 +589,11 @@ class RelayBridge(commands.Cog):
             app.router.add_get("/tts/queue", self._handle_tts_queue)
             app.router.add_post("/tts/audio", self._handle_tts_audio)
             app.router.add_post("/tts/fail", self._handle_tts_fail)
+            app.router.add_post("/tts/models/report", self._handle_tts_models_report)
+        if self.key or self.tts_key:
+            app.router.add_get("/tts/models", self._handle_tts_models_get)
+        if self.key:
+            app.router.add_post("/tts/models/desired", self._handle_tts_models_desired)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         try:
@@ -643,7 +740,7 @@ class RelayBridge(commands.Cog):
         name="tts",
         description="文章を音声ファイルに変換して投稿します（VOICEVOX・生成は少し時間がかかります）")
     @app_commands.describe(text="読み上げる文章（200文字まで）",
-                           style="声のスタイル番号（任意。既定は 3=ずんだもん ノーマル）")
+                           style="声のスタイル番号（任意。既定は 10=雨晴はう ノーマル）")
     async def tts(self, interaction: discord.Interaction, text: str,
                   style: int = TTS_DEFAULT_STYLE_ID):
         if not self.tts_enabled:
@@ -662,6 +759,14 @@ class RelayBridge(commands.Cog):
         if not 0 <= style <= TTS_MAX_STYLE_ID:
             await interaction.response.send_message(
                 "スタイル番号が範囲外です。", ephemeral=True)
+            return
+        available = self.tts_models.reported_styles()
+        if available is None:
+            available = list(TTS_FALLBACK_STYLE_IDS)
+        if style not in available:
+            await interaction.response.send_message(
+                f"その声は現在使えません（使えるスタイル: {', '.join(str(s) for s in available)}）。",
+                ephemeral=True)
             return
         await interaction.response.defer()
         ack = await interaction.followup.send("🔊 読み上げを生成しています…")
@@ -781,6 +886,43 @@ class RelayBridge(commands.Cog):
         status, payload = await self.tts_service.fail(
             body["job_id"], str(body.get("reason") or ""))
         return web.json_response(payload, status=status)
+
+    # ---------- TTSモデル管理ハンドラ ----------
+
+    async def _handle_tts_models_get(self, request: web.Request) -> web.Response:
+        if not (self._authorized(request) or self._tts_authorized(request)):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        return web.json_response(self.tts_models.snapshot())
+
+    async def _handle_tts_models_desired(self, request: web.Request) -> web.Response:
+        # desired の設定は連携先Claude（RELAY_KEY）のみ
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "invalid body"}, status=400)
+        models = valid_model_names(body.get("models"))
+        if models is None:
+            return web.json_response({"error": "invalid models"}, status=400)
+        return web.json_response({"desired": self.tts_models.set_desired(models)})
+
+    async def _handle_tts_models_report(self, request: web.Request) -> web.Response:
+        # 状態報告は生成デーモン（TTS_KEY）のみ
+        if not self._tts_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "invalid body"}, status=400)
+        installed = valid_model_names(body.get("installed"))
+        styles = body.get("styles")
+        if installed is None or not isinstance(styles, list):
+            return web.json_response({"error": "invalid report"}, status=400)
+        try:
+            reported = self.tts_models.set_reported(
+                installed, styles, str(body.get("error") or ""))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "invalid report"}, status=400)
+        return web.json_response({"reported": reported})
 
 
 async def setup(bot: commands.Bot):
