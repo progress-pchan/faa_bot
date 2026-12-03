@@ -154,6 +154,8 @@ TOOLS = [
               "required": ["name", "due"]}}}, ["tasks"]),
 ]
 
+OPERATION_NAMES = {tool["function"]["name"] for tool in TOOLS}
+
 ROUTER_PROMPT = (
     "あなたはDiscord Botの操作窓口です。発言が、下のツールで実行できる操作の依頼なら、対応するツールを呼んでください。\n"
     "- 複数の依頼は、1回の発言からまとめて呼ぶ（タスクが複数なら task_add の tasks 配列に全部入れる）。\n"
@@ -342,25 +344,60 @@ class ChatOps(commands.Cog):
                 await inter._send(content[:600])
                 return True
             return False
-        mention_ids = {u.id for u in message.mentions}
-        for call in calls[:MAX_TOOL_CALLS]:
+        parsed = []
+        for call in calls:
             fn = (call.get("function") or {})
-            name = fn.get("name", "")
             try:
                 args = json.loads(fn.get("arguments") or "{}")
                 if not isinstance(args, dict):
                     args = {}
             except ValueError:
                 args = {}
+            parsed.append((fn.get("name", ""), args))
+        await self.execute_operations(message, parsed)
+        return True
+
+    async def execute_operations(self, message: discord.Message, calls) -> int:
+        """(操作名, 引数) の列を実行し、実行できた件数を返す。
+
+        Groq経由（try_handle）と連携先Claude経由（run_relay_operations）で共用する。
+        1件が失敗しても、残りは続けて試みる。
+        """
+        mention_ids = {u.id for u in message.mentions}
+        executed = 0
+        for name, args in list(calls)[:MAX_TOOL_CALLS]:
             handler = getattr(self, f"_do_{name}", None)
             if handler is None:
                 continue
             try:
                 await handler(message, args, mention_ids)
+                executed += 1
             except Exception:
                 LOGGER.exception("操作 %s の実行中にエラーが発生しました", name)
-                await ChatInteraction(message)._send("⚠️ 操作の途中でエラーが発生しました。もう一度お試しください。")
-        return True
+                await ChatInteraction(message)._send(
+                    "⚠️ 操作の途中でエラーが発生しました。もう一度お試しください。")
+        return executed
+
+    async def run_relay_operations(self, message: discord.Message, operations) -> tuple[int, list]:
+        """連携先Claudeが解釈した操作を実行する。戻り値: (実行件数, 却下した操作名)。
+
+        解釈（どの操作か・引数は何か）は連携先が行い、ここでは操作名と
+        引数の形だけを検証して、既存の実行部（_do_*）に渡す。
+        """
+        calls, rejected = [], []
+        if isinstance(operations, list):
+            for op in operations:
+                if not isinstance(op, dict):
+                    rejected.append("")
+                    continue
+                name = op.get("name")
+                args = op.get("args")
+                if name not in OPERATION_NAMES or not isinstance(args, dict):
+                    rejected.append(str(name))
+                    continue
+                calls.append((name, args))
+        executed = await self.execute_operations(message, calls)
+        return executed, rejected
 
     # ---------- 共通 ----------
     async def _say(self, message: discord.Message, text: str):
