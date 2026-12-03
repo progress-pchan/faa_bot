@@ -18,6 +18,12 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
                              元のメンションへのリプライ形式で投稿し、done にする
   POST /relay/silent         {event_id} 無言判定として done にする
   POST /relay/release        {event_id} 処理失敗時に pending へ戻す
+  POST /relay/ops            {event_id, operations: [{name, args}, ...]}
+                             連携先Claudeが解釈したBot操作（タスク・好感度・
+                             ランキング・usage等、ChatOpsの操作一式）を実行する。
+                             結果は元のメンションへの返信でBotが投稿し、項目を
+                             done にする。操作の解釈は連携先が行い、Botは
+                             操作名と引数の検証だけを行う
 
 読み上げ（TTS）も同じサーバーで受け渡す。生成はこのVMでは行わず、
 Muse の VM 上の常駐デーモンが VOICEVOX で生成して音声ファイルを戻し、
@@ -83,6 +89,7 @@ LEASE_SECONDS = 900           # processing のまま放置された項目を pen
 CONTEXT_MESSAGES = 8          # キュー項目に含める直前の文脈の件数
 CONTEXT_CHARS = 300           # 文脈1件の最大文字数
 MAX_REPLY_CHARS = 2000        # Discordの投稿上限
+MAX_OPS_PER_REQUEST = 6       # /relay/ops で1回に実行できる操作数（ChatOpsの上限と揃える）
 FLAG_CACHE_SECONDS = 2        # /relay/flag の結果キャッシュ（負荷対策）
 FLAG_RATE_LIMIT = 120         # /relay/flag の1分あたりIP別リクエスト上限
 
@@ -225,6 +232,15 @@ class RelayQueue:
             event_id, {STATE_PENDING, STATE_PROCESSING}, state, claimed_at=None)
 
 
+class OpsError(Exception):
+    """リレー操作の実行側が返す、HTTPステータス付きの失敗。"""
+
+    def __init__(self, status: int, payload: dict):
+        super().__init__(payload.get("error", "ops error"))
+        self.status = status
+        self.payload = payload
+
+
 class RelayService:
     """APIの本体。HTTP層から切り離してあるので、投稿処理を差し替えてテストできる。
 
@@ -283,6 +299,34 @@ class RelayService:
         if await self.queue.release(str(event_id)) is None:
             return 409, {"error": "not processing", "state": item.get("state")}
         return 200, {"ok": True}
+
+    async def ops(self, event_id, operations, executor) -> tuple[int, dict]:
+        """連携先Claudeが解釈したBot操作を実行する。
+
+        executor: async (item, operations) -> (実行件数, 却下した操作名)。
+        結果の投稿は executor 側（ChatOps）が元のメンションへの返信で行う。
+        1件でも実行できたら項目を done に閉じる（フォールバックを止める）。
+        """
+        if not isinstance(operations, list) or not operations:
+            return 400, {"error": "operations is required"}
+        if len(operations) > MAX_OPS_PER_REQUEST:
+            return 400, {"error": "too many operations"}
+        item = await self.queue.get(str(event_id))
+        if item is None:
+            return 404, {"error": "unknown event_id"}
+        if item.get("state") != STATE_PROCESSING:
+            return 409, {"error": "not processing", "state": item.get("state")}
+        try:
+            executed, rejected = await executor(item, operations)
+        except OpsError as error:
+            return error.status, error.payload
+        except Exception:
+            LOGGER.exception("リレー操作の実行に失敗しました (event_id=%s)", event_id)
+            return 502, {"error": "failed to execute"}
+        if executed == 0:
+            return 400, {"error": "no valid operations", "rejected": rejected}
+        await self.queue.silent(str(event_id))
+        return 200, {"ok": True, "executed": executed, "rejected": rejected}
 
 
 class TtsQueue:
@@ -589,6 +633,7 @@ class RelayBridge(commands.Cog):
             app.router.add_post("/relay/reply", self._handle_reply)
             app.router.add_post("/relay/silent", self._handle_silent)
             app.router.add_post("/relay/release", self._handle_release)
+            app.router.add_post("/relay/ops", self._handle_ops)
             app.router.add_post("/tts/enqueue", self._handle_tts_enqueue)
         if self.tts_key:
             app.router.add_get("/tts/flag", self._handle_tts_flag)
@@ -738,6 +783,36 @@ class RelayBridge(commands.Cog):
             return web.json_response({"error": "event_id is required"}, status=400)
         status, payload = await self.service.release(body["event_id"])
         return web.json_response(payload, status=status)
+
+    async def _handle_ops(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None or not body.get("event_id"):
+            return web.json_response({"error": "event_id is required"}, status=400)
+        status, payload = await self.service.ops(
+            body["event_id"], body.get("operations"), self._execute_ops)
+        return web.json_response(payload, status=status)
+
+    async def _execute_ops(self, item: dict, operations):
+        """元のメンションを取得し、ChatOps に操作を実行させる。
+
+        実行主体はあくまでメンションの発言者本人（ChatOps が message.author で
+        判定する）。結果は ChatOps が元のメンションへの返信で投稿する。
+        """
+        channel = self.bot.get_channel(int(item["channel_id"]))
+        if channel is None:
+            channel = await self.bot.fetch_channel(int(item["channel_id"]))
+        try:
+            message = await channel.fetch_message(int(item["event_id"]))
+        except discord.HTTPException:
+            raise OpsError(404, {"error": "message not found"})
+        if message.guild is None:
+            raise OpsError(400, {"error": "message is not in a guild"})
+        ops_cog = self.bot.get_cog("ChatOps")
+        if ops_cog is None:
+            raise OpsError(503, {"error": "chat operations are unavailable"})
+        return await ops_cog.run_relay_operations(message, operations)
 
 
     # ---------- 読み上げ（TTS） ----------
