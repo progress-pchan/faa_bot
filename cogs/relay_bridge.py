@@ -24,6 +24,11 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
                              結果は元のメンションへの返信でBotが投稿し、項目を
                              done にする。操作の解釈は連携先が行い、Botは
                              操作名と引数の検証だけを行う
+  POST /relay/quiz/register  {guild_id, channel_id, message_id, question_id,
+                             choices, correct_label, role_id, expires_at?}
+                             リスニングクイズの回答メッセージを登録する。
+                             登録済みメッセージへのリアクションで正誤を判定し、
+                             ロールに応じた好感度を加減する
 
 読み上げ（TTS）も同じサーバーで受け渡す。生成はこのVMでは行わず、
 Muse の VM 上の常駐デーモンが VOICEVOX で生成して音声ファイルを戻し、
@@ -92,6 +97,11 @@ MAX_REPLY_CHARS = 2000        # Discordの投稿上限
 MAX_OPS_PER_REQUEST = 6       # /relay/ops で1回に実行できる操作数（ChatOpsの上限と揃える）
 FLAG_CACHE_SECONDS = 2        # /relay/flag の結果キャッシュ（負荷対策）
 FLAG_RATE_LIMIT = 120         # /relay/flag の1分あたりIP別リクエスト上限
+QUIZ_FILE_DEFAULT = Path(__file__).parent.parent / "relay_quiz.json"
+QUIZ_MAX_CHOICES = 6          # リアクションで選べる選択肢の上限
+QUIZ_ROLE_CORRECT = 20        # 対象ロールの正解時
+QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
+QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
 
 STATE_PENDING = "pending"
 STATE_PROCESSING = "processing"
@@ -588,6 +598,151 @@ class TtsModelStore:
         return [int(s) for s in styles] if isinstance(styles, list) else None
 
 
+def _quiz_id(value) -> str | None:
+    text = str(value or "").strip()
+    return text if text.isdigit() else None
+
+
+def _quiz_points(value, default: int) -> int | None:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if -100 <= value <= 100 else None
+
+
+def quiz_choice_from_emoji(emoji: str, choices: list[str]) -> str | None:
+    """リアクション絵文字を選択肢ラベルへ対応付ける。"""
+    text = str(emoji or "").replace("\ufe0f", "")
+    digit_map = {
+        "1\u20e3": "1", "2\u20e3": "2", "3\u20e3": "3",
+        "4\u20e3": "4", "5\u20e3": "5", "6\u20e3": "6",
+    }
+    letter_map = {
+        "\U0001F1E6": "A", "\U0001F1E7": "B",
+        "\U0001F1E8": "C", "\U0001F1E9": "D",
+        "\U0001F1EA": "E", "\U0001F1EB": "F",
+    }
+    label = digit_map.get(text) or letter_map.get(text) or text.strip().upper()
+    return label if label in choices else None
+
+
+def quiz_delta(has_role: bool, correct: bool, quiz: dict) -> int:
+    if not has_role:
+        return int(quiz.get("other_points", QUIZ_OTHER_POINTS))
+    if correct:
+        return int(quiz.get("role_correct", QUIZ_ROLE_CORRECT))
+    return int(quiz.get("role_wrong", QUIZ_ROLE_WRONG))
+
+
+class ListeningQuizStore:
+    """リスニングクイズの登録と回答済み記録。JSONファイルに永続化する。"""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._quizzes: dict[str, dict] = {}
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        quizzes = data.get("quizzes") if isinstance(data, dict) else None
+        if isinstance(quizzes, dict):
+            self._quizzes = {str(k): v for k, v in quizzes.items()
+                             if isinstance(v, dict)}
+
+    def _save(self):
+        text = json.dumps({"quizzes": self._quizzes}, ensure_ascii=False, indent=1)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def register(self, body: dict) -> tuple[int, dict]:
+        guild_id = _quiz_id(body.get("guild_id"))
+        channel_id = _quiz_id(body.get("channel_id"))
+        message_id = _quiz_id(body.get("message_id"))
+        role_id = _quiz_id(body.get("role_id"))
+        question_id = str(body.get("question_id") or "").strip()
+        choices_raw = body.get("choices")
+        correct_label = str(body.get("correct_label") or "").strip()
+        if not guild_id or not channel_id or not message_id or not role_id:
+            return 400, {"error": "guild_id, channel_id, message_id and role_id are required"}
+        if not question_id or len(question_id) > 32:
+            return 400, {"error": "question_id is required"}
+        if not isinstance(choices_raw, list) or not 2 <= len(choices_raw) <= QUIZ_MAX_CHOICES:
+            return 400, {"error": "choices must contain 2 to 6 labels"}
+        choices = [str(c).strip() for c in choices_raw]
+        if any(not c or len(c) > 8 for c in choices) or len(set(choices)) != len(choices):
+            return 400, {"error": "choices must be unique short labels"}
+        if correct_label not in choices:
+            return 400, {"error": "correct_label must be one of choices"}
+        role_correct = _quiz_points(body.get("role_correct"), QUIZ_ROLE_CORRECT)
+        role_wrong = _quiz_points(body.get("role_wrong"), QUIZ_ROLE_WRONG)
+        other_points = _quiz_points(body.get("other_points"), QUIZ_OTHER_POINTS)
+        if role_correct is None or role_wrong is None or other_points is None:
+            return 400, {"error": "points must be integers from -100 to 100"}
+        expires_at = str(body.get("expires_at") or "").strip()
+        if expires_at:
+            try:
+                datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            except ValueError:
+                return 400, {"error": "expires_at must be an ISO 8601 datetime"}
+        existing = self._quizzes.get(message_id, {})
+        self._quizzes[message_id] = {
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "message_id": message_id,
+            "question_id": question_id,
+            "choices": choices,
+            "correct_label": correct_label,
+            "role_id": role_id,
+            "role_correct": role_correct,
+            "role_wrong": role_wrong,
+            "other_points": other_points,
+            "expires_at": expires_at,
+            "answers": existing.get("answers", {}) if isinstance(existing.get("answers"), dict) else {},
+            "created_at": datetime.now(JST).isoformat(),
+        }
+        self._save()
+        return 200, {"ok": True, "message_id": message_id, "question_id": question_id}
+
+    def get(self, message_id: str) -> dict | None:
+        quiz = self._quizzes.get(str(message_id))
+        return quiz if isinstance(quiz, dict) else None
+
+    def is_expired(self, quiz: dict, now: datetime | None = None) -> bool:
+        expires_at = str(quiz.get("expires_at") or "").strip()
+        if not expires_at:
+            return False
+        try:
+            expires = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=JST)
+        return (now or datetime.now(JST)) >= expires
+
+    def has_answered(self, message_id: str, user_id: str) -> bool:
+        quiz = self.get(message_id)
+        return bool(quiz and str(user_id) in quiz.get("answers", {}))
+
+    def record_answer(self, message_id: str, user_id: str, choice: str,
+                      correct: bool, delta: int) -> bool:
+        quiz = self.get(message_id)
+        if quiz is None or self.has_answered(message_id, user_id):
+            return False
+        quiz.setdefault("answers", {})[str(user_id)] = {
+            "choice": choice,
+            "correct": bool(correct),
+            "delta": int(delta),
+            "answered_at": datetime.now(JST).isoformat(),
+        }
+        self._save()
+        return True
+
+
 class RelayBridge(commands.Cog):
     """キューの保持とリレーAPIの公開、Discordへの投稿を担う Cog。"""
 
@@ -614,6 +769,9 @@ class RelayBridge(commands.Cog):
                                       self._post_notice)
         tts_models_path = setting("TTS_MODELS_PATH", str(TTS_MODELS_FILE_DEFAULT))
         self.tts_models = TtsModelStore(tts_models_path)
+        quiz_path = setting("RELAY_QUIZ_PATH", str(QUIZ_FILE_DEFAULT))
+        self.quiz_store = ListeningQuizStore(quiz_path)
+        self._quiz_lock = asyncio.Lock()
         self.enabled = False
         self.tts_enabled = False
         self._runner: web.AppRunner | None = None
@@ -634,6 +792,7 @@ class RelayBridge(commands.Cog):
             app.router.add_post("/relay/silent", self._handle_silent)
             app.router.add_post("/relay/release", self._handle_release)
             app.router.add_post("/relay/ops", self._handle_ops)
+            app.router.add_post("/relay/quiz/register", self._handle_quiz_register)
             app.router.add_post("/tts/enqueue", self._handle_tts_enqueue)
         if self.tts_key:
             app.router.add_get("/tts/flag", self._handle_tts_flag)
@@ -813,6 +972,86 @@ class RelayBridge(commands.Cog):
         if ops_cog is None:
             raise OpsError(503, {"error": "chat operations are unavailable"})
         return await ops_cog.run_relay_operations(message, operations)
+
+    async def _handle_quiz_register(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "json body is required"}, status=400)
+        status, payload = self.quiz_store.register(body)
+        return web.json_response(payload, status=status)
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        if not self.enabled or payload.guild_id is None:
+            return
+        if self.bot.user is not None and payload.user_id == self.bot.user.id:
+            return
+        quiz = self.quiz_store.get(str(payload.message_id))
+        if quiz is None or self.quiz_store.is_expired(quiz):
+            return
+        if str(payload.channel_id) != str(quiz.get("channel_id")):
+            return
+        if str(payload.guild_id) != str(quiz.get("guild_id")):
+            return
+        choice = quiz_choice_from_emoji(str(payload.emoji), list(quiz.get("choices", [])))
+        if choice is None:
+            return
+        async with self._quiz_lock:
+            if self.quiz_store.has_answered(str(payload.message_id), str(payload.user_id)):
+                return
+            guild = self.bot.get_guild(payload.guild_id)
+            if guild is None:
+                try:
+                    guild = await self.bot.fetch_guild(payload.guild_id)
+                except discord.HTTPException:
+                    return
+            member = payload.member or guild.get_member(payload.user_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(payload.user_id)
+                except discord.HTTPException:
+                    return
+            if getattr(member, "bot", False):
+                return
+            has_role = any(str(role.id) == str(quiz.get("role_id"))
+                           for role in getattr(member, "roles", []))
+            correct = choice == str(quiz.get("correct_label"))
+            delta = quiz_delta(has_role, correct, quiz)
+            affinity = self.bot.get_cog("Affinity")
+            if affinity is None:
+                LOGGER.warning("リスニングクイズの好感度Cogが見つかりません")
+                return
+            now = datetime.now(JST)
+            note = json.dumps({
+                "question_id": quiz.get("question_id"),
+                "choice": choice,
+                "correct": correct,
+                "has_role": has_role,
+            }, ensure_ascii=False)
+            applied = affinity._add(
+                payload.user_id, delta, "quiz", now,
+                ref_id=int(payload.message_id), note=note, capped=False)
+            if applied == 0:
+                return
+            if not self.quiz_store.record_answer(
+                    str(payload.message_id), str(payload.user_id), choice, correct, applied):
+                return
+            result = "⭕ 正解！" if correct else "❌ 不正解。"
+            text = (f"<@{payload.user_id}> {result} "
+                    f"{quiz.get('question_id')}の好感度 {applied:+d}pt")
+            try:
+                channel = self.bot.get_channel(payload.channel_id)
+                if channel is None:
+                    channel = await self.bot.fetch_channel(payload.channel_id)
+                message = await channel.fetch_message(payload.message_id)
+                await message.reply(
+                    content=text,
+                    allowed_mentions=discord.AllowedMentions(
+                        everyone=False, users=True, roles=False, replied_user=False))
+            except discord.HTTPException:
+                LOGGER.exception("リスニングクイズの結果投稿に失敗しました")
 
 
     # ---------- 読み上げ（TTS） ----------
