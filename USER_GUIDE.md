@@ -358,8 +358,34 @@ Bot にメンションすると返答します。メンションするとまず 
 通常メンションは、Bot 本体（Wispbyte 側）がキューに保存し、連携先 Muse が HTTP API でキューだけを確認して返信文を戻します。投稿は Bot 本体が行い、Discord トークンが Wispbyte の外に出ることはありません。
 
 - 有効化には `.env` の `RELAY_KEY`（リレー用キー）と `RELAY_PORT`（Wispbyte の割り当てポート）が必要です。未設定の場合は従来通りフォールバックのみで動作します
-- API: `GET /relay/flag`（未処理の有無のみ・未認証）、`GET /relay/queue`（取得して処理中に変更）、`POST /relay/reply`（返信を投稿）、`POST /relay/silent`（無言判定）、`POST /relay/release`（未処理へ戻す）。`flag` 以外は `X-Relay-Key` ヘッダー必須です
+- API: `GET /relay/flag`（未処理の有無のみ・未認証）、`GET /relay/queue`（取得して処理中に変更）、`POST /relay/reply`（返信を投稿）、`POST /relay/silent`（無言判定）、`POST /relay/release`（未処理へ戻す）、`POST /relay/ops`（Bot操作の実行）。`flag` 以外は `X-Relay-Key` ヘッダー必須です
 - キューは `relay_queue.json` に保存され、再起動後も未処理分が残ります。Groq フォールバックが投稿した項目は閉じられ、遅れてきた Muse 側の返信は投稿されません
+- `/relay/ops` では、連携先 Muse が発言を解釈した Bot 操作（タスクの登録・進捗・削除・一覧、好感度の表示・ランキング・ポイント調整、AI利用状況）を実行できます。操作はメンションした本人の権限で実行され、結果は Bot が元のメンションへの返信で投稿します。タスク削除は従来通り、本人だけが押せる確認ボタンが付きます。好感度ポイントの調整は、既存の管理者コマンドと同じくサーバーの「管理者」権限を持つ人の発言でだけ実行されます（メンション経由・チャット経由共通）
+- `/kyote create scenario:<大まかなシナリオ>` で、シナリオをリレーキューへ入れ、連携先 Muse が共通テスト英語リスニング仕様のオリジナル問題を作成して投稿します。`section`（大問）、`difficulty`（難易度）、`image`（図やグラフを使うか）、`daily_pool`（毎日配信の候補に入れるか、既定は入れる）を指定できます
+
+## 読み上げ（/tts）
+
+`/tts text:<文章>` で、文章を音声ファイル（VOICEVOX）に変換して投稿します。`style` で声のスタイル番号を指定できます（任意・既定は 10=雨晴はう ノーマル）。使える声は、現在読み込まれているモデルによります（当初は雨晴はうとずんだもん）。
+
+- 文章は200文字までです。生成には数秒〜数十秒かかり、完了すると音声ファイルが返信で投稿されます
+- 音声の生成は Bot 本体ではなく、Muse の VM 上の常駐デーモンが行います。デーモンが応答しない状態が5分続くと、タイムアウトとして失敗が通知されます
+
+### 読み上げの仕組み（運用者向け）
+
+`/tts` のジョブは Bot 本体（Wispbyte 側）がキューに保存し、生成デーモンが HTTP API で取得して音声ファイルを戻します。投稿は Bot 本体が行います。
+
+- 有効化には `.env` の `TTS_KEY`（TTS用キー）が必要です。リレーの `RELAY_KEY` とは別のキーで、生成デーモン（nosuke側VM）だけが持ちます。サーバーはリレーと共用です（`RELAY_PORT`）
+- API: `GET /tts/flag`（未処理の有無のみ・未認証）、`GET /tts/queue`（取得して処理中に変更）、`POST /tts/audio`（音声ファイルを投稿・multipart）、`POST /tts/fail`（生成失敗を通知）。`flag` 以外は `X-Tts-Key` ヘッダー必須です
+- キューは `tts_queue.json` に保存され、再起動後も未処理分が残ります
+
+### 読み上げモデルの管理（連携先Claude向け）
+
+読み込む音声モデルは、連携先 Muse が API で変更できます。「希望するモデル一覧（desired）」を設定すると、生成デーモンが次回確認時に自分の VM のモデル置き場をそれに合わせ（ダウンロード/削除）、読み込めたモデルとスタイル番号を報告します。反映には少し時間がかかります。
+
+- `GET /tts/models`（`X-Relay-Key` か `X-Tts-Key`）: 現在の desired と、デーモンの最新報告（installed / styles / error / updated_at）を返します
+- `POST /tts/models/desired`（`X-Relay-Key` のみ）: body `{"models": ["0.vvm", "5.vvm"]}` で desired を置き換えます。指定できるのは voicevox_vvm 0.17.1 の配布名（`0.vvm`〜`26.vvm`、`n0.vvm`、`s0.vvm`）だけです
+- `POST /tts/models/report`（`X-Tts-Key` のみ）: 生成デーモン専用の状態報告です
+- 状態は `tts_models.json` に保存されます。`/tts` で使えるスタイルは、最新の報告に含まれるものだけです（未報告時は雨晴はう・ずんだもんのみ）
 
 ### Deep（深く考える）返答
 
