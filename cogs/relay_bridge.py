@@ -66,6 +66,8 @@ Discordコマンド:
   /tts text:<文章> style:<番号（任意・既定10=雨晴はう ノーマル）>
   /kyote create scenario:<大まかなシナリオ> section:<大問（任意）> difficulty:<難易度（任意）>
                 image:<図を使うか（任意）> daily_pool:<毎日配信候補に入れるか（任意・既定True）>
+                audio1:<音源1（任意）> audio2:<音源2（任意）> audio3:<音源3（任意）>
+                シナリオ内の <BGM:1> / <Music:1> などで音源を参照できる
                 シナリオをリレーキューへ入れ、連携先Claudeが共テ仕様の
                 オリジナル問題を作成して投稿する
 """
@@ -109,6 +111,9 @@ QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
 KYOTE_MAX_SCENARIO_CHARS = 1000  # /kyote create のシナリオ上限
 KYOTE_SECTIONS = ("第1問A", "第1問B", "第2問", "第3問", "第4問A", "第4問B", "第5問", "第6問A", "第6問B")
 KYOTE_DIFFICULTIES = ("易", "標準", "難")
+KYOTE_AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a"}
+KYOTE_MAX_AUDIO_BYTES = 8 * 1024 * 1024
+KYOTE_MAX_AUDIO_ATTACHMENTS = 3
 
 STATE_PENDING = "pending"
 STATE_PROCESSING = "processing"
@@ -139,9 +144,27 @@ def key_matches(provided: str | None, expected: str | None) -> bool:
     return hmac.compare_digest(provided, expected)
 
 
+def kyote_attachment_payload(index: int, *, filename: str, url: str, size: int,
+                             content_type: str | None) -> dict:
+    """`/kyote create` の音源添付を連携先へ渡す形に整える。"""
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in KYOTE_AUDIO_EXTENSIONS and not str(content_type or "").startswith("audio/"):
+        raise ValueError("unsupported audio file")
+    if int(size) > KYOTE_MAX_AUDIO_BYTES:
+        raise ValueError("audio file too large")
+    return {
+        "index": int(index),
+        "filename": Path(filename or f"audio{index}").name,
+        "url": url,
+        "size": int(size),
+        "content_type": content_type or "",
+    }
+
+
 def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str | None,
                          image: bool, daily_pool: bool, guild_id, channel_id,
-                         author_id, author: str, created_at: str) -> dict:
+                         author_id, author: str, created_at: str,
+                         attachments: list[dict] | None = None) -> dict:
     """`/kyote create` の入力を連携先へ渡す形に整える。"""
     return {
         "scenario": scenario.strip()[:KYOTE_MAX_SCENARIO_CHARS],
@@ -154,6 +177,7 @@ def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str 
         "author_id": str(author_id),
         "author": author,
         "created_at": created_at,
+        "attachments": list(attachments or [])[:KYOTE_MAX_AUDIO_ATTACHMENTS],
     }
 
 
@@ -1115,7 +1139,10 @@ class RelayBridge(commands.Cog):
         section="大問（任意）",
         difficulty="難易度（任意）",
         image="図やグラフを使う問題にするか（任意）",
-        daily_pool="毎日配信の候補に入れるか（任意・既定は入れる）")
+        daily_pool="毎日配信の候補に入れるか（任意・既定は入れる）",
+        audio1="音源1（任意・<BGM:1> / <Music:1> で参照）",
+        audio2="音源2（任意・<BGM:2> / <Music:2> で参照）",
+        audio3="音源3（任意・<BGM:3> / <Music:3> で参照）")
     @app_commands.choices(
         section=[app_commands.Choice(name=name, value=name) for name in KYOTE_SECTIONS],
         difficulty=[app_commands.Choice(name=name, value=name) for name in KYOTE_DIFFICULTIES])
@@ -1124,7 +1151,10 @@ class RelayBridge(commands.Cog):
                            section: str | None = None,
                            difficulty: str | None = None,
                            image: bool = False,
-                           daily_pool: bool = True):
+                           daily_pool: bool = True,
+                           audio1: discord.Attachment | None = None,
+                           audio2: discord.Attachment | None = None,
+                           audio3: discord.Attachment | None = None):
         if not self.enabled:
             await interaction.response.send_message(
                 "連携は現在無効です。", ephemeral=True)
@@ -1133,6 +1163,23 @@ class RelayBridge(commands.Cog):
         if not scenario:
             await interaction.response.send_message(
                 "シナリオが空です。", ephemeral=True)
+            return
+        attachments = []
+        try:
+            for attachment in (audio1, audio2, audio3):
+                if attachment is None:
+                    continue
+                attachments.append(kyote_attachment_payload(
+                    len(attachments) + 1,
+                    filename=attachment.filename,
+                    url=attachment.url,
+                    size=attachment.size,
+                    content_type=attachment.content_type))
+        except ValueError as error:
+            message = ("音源ファイルが大きすぎます（8MBまで）。"
+                       if str(error) == "audio file too large"
+                       else "音源は mp3 / wav / ogg / opus / m4a で送ってください。")
+            await interaction.response.send_message(message, ephemeral=True)
             return
         await interaction.response.defer()
         ack = await interaction.followup.send("🎧 共テオリジナル問題を作成しています…")
@@ -1146,7 +1193,8 @@ class RelayBridge(commands.Cog):
             channel_id=interaction.channel_id,
             author_id=interaction.user.id,
             author=interaction.user.display_name,
-            created_at=datetime.now(JST).isoformat())
+            created_at=datetime.now(JST).isoformat(),
+            attachments=attachments)
         if not await self.enqueue_kyote_create(ack, payload):
             await ack.edit(content="受け付けに失敗しました。少し待ってからもう一度試してください。")
 
