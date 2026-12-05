@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock, patch
 from cogs import ai_reply as ar
 from cogs.ai_reply import AIReply
 from cogs.relay_bridge import (OpsError, RelayBridge, RelayQueue, RelayService,
-                               key_matches, kyote_create_content,
-                               kyote_create_payload)
+                               key_matches, kyote_attachment_payload,
+                               kyote_create_content, kyote_create_payload)
 
 
 def make_item(event_id="100", **overrides):
@@ -170,6 +170,21 @@ class RelayServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(items[0]["kind"], "kyote_create")
         self.assertEqual(items[0]["payload"]["scenario"], "化石を落とす話")
         self.assertTrue(items[0]["content"].startswith("[[KYOTE_CREATE]] "))
+
+    def test_kyote_attachment_payload(self):
+        payload = kyote_attachment_payload(
+            1, filename="bgm.mp3", url="https://example.invalid/bgm.mp3",
+            size=123, content_type="audio/mpeg")
+        self.assertEqual(payload["index"], 1)
+        self.assertEqual(payload["filename"], "bgm.mp3")
+        with self.assertRaises(ValueError):
+            kyote_attachment_payload(
+                1, filename="note.txt", url="https://example.invalid/note.txt",
+                size=123, content_type="text/plain")
+        with self.assertRaises(ValueError):
+            kyote_attachment_payload(
+                1, filename="big.mp3", url="https://example.invalid/big.mp3",
+                size=9 * 1024 * 1024, content_type="audio/mpeg")
 
     def test_kyote_payload_defaults(self):
         payload = kyote_create_payload(
