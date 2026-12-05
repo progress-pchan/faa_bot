@@ -18,14 +18,66 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
                              元のメンションへのリプライ形式で投稿し、done にする
   POST /relay/silent         {event_id} 無言判定として done にする
   POST /relay/release        {event_id} 処理失敗時に pending へ戻す
+  POST /relay/ops            {event_id, operations: [{name, args}, ...]}
+                             連携先Claudeが解釈したBot操作（タスク・好感度・
+                             ランキング・usage等、ChatOpsの操作一式）を実行する。
+                             結果は元のメンションへの返信でBotが投稿し、項目を
+                             done にする。操作の解釈は連携先が行い、Botは
+                             操作名と引数の検証だけを行う
+  POST /relay/quiz/register  {guild_id, channel_id, message_id, question_id,
+                             choices, correct_label, role_id, expires_at?}
+                             リスニングクイズの回答メッセージを登録する。
+                             登録済みメッセージへのリアクションで正誤を判定し、
+                             ロールに応じた好感度を加減する
+
+読み上げ（TTS）も同じサーバーで受け渡す。生成はこのVMでは行わず、
+Muse の VM 上の常駐デーモンが VOICEVOX で生成して音声ファイルを戻し、
+このモジュールが Discord へ投稿する。キーはリレーとは別の TTS_KEY を使う
+（連携先Claudeには渡さない、nosuke側VM専用のキー）。
+
+設定（リレーと同じ流儀）:
+  TTS_KEY          TTS用キー（未設定なら読み上げは無効）
+  TTS_QUEUE_PATH   キューの保存先（既定はリポジトリ直下の tts_queue.json）
+  TTS_MODELS_PATH  モデル管理の保存先（既定はリポジトリ直下の tts_models.json）
+
+API（キーは X-Tts-Key ヘッダー。/tts/flag のみ未認証）:
+  GET  /tts/flag             未処理ジョブの有無だけを返す
+  GET  /tts/queue?limit=N    未処理ジョブを返し、processing にする（最大5件）
+  POST /tts/audio            multipart（job_id, file）processing の場合だけ
+                             音声ファイルを元のチャンネルへ投稿し、done にする
+  POST /tts/fail             {job_id, reason?} 生成失敗として failed にし、
+                             チャンネルへ失敗を通知する
+
+連携先Claudeがメンション依頼で読み上げを生成する場合は、RELAY_KEY で
+POST /tts/enqueue {event_id, guild_id?, channel_id, author_id?, author?,
+text, style_id?} を呼ぶ。/tts と同じ検証でジョブをキューへ入れ、
+生成中メッセージへ音声を返信する。
+
+モデル管理（インストールする音声モデルの変更）も同じサーバーで行う。
+「希望するモデル一覧（desired）」は連携先Claudeが RELAY_KEY で設定し、
+生成デーモンが TTS_KEY で取得して自分のVMへダウンロード/削除し、
+実際に読み込めたモデルとスタイルを報告（report）する。
+
+  GET  /tts/models           desired と最新の report を返す（RELAY_KEY / TTS_KEY のどちらでも可）
+  POST /tts/models/desired   {models: ["0.vvm", ...]} desired を置き換える（RELAY_KEY のみ）
+  POST /tts/models/report    {installed, styles, error?} デーモンの状態報告（TTS_KEY のみ）
+
+Discordコマンド:
+  /tts text:<文章> style:<番号（任意・既定10=雨晴はう ノーマル）>
+  /kyote create scenario:<大まかなシナリオ> section:<大問（任意）> difficulty:<難易度（任意）>
+                image:<図を使うか（任意）> daily_pool:<毎日配信候補に入れるか（任意・既定True）>
+                シナリオをリレーキューへ入れ、連携先Claudeが共テ仕様の
+                オリジナル問題を作成して投稿する
 """
 from __future__ import annotations
 
 import asyncio
 import hmac
+import io
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +85,8 @@ from zoneinfo import ZoneInfo
 
 import discord
 from aiohttp import web
-from discord.ext import commands
+from discord import app_commands
+from discord.ext import commands, tasks
 
 LOGGER = logging.getLogger(__name__)
 JST = ZoneInfo("Asia/Tokyo")
@@ -45,8 +98,17 @@ LEASE_SECONDS = 900           # processing のまま放置された項目を pen
 CONTEXT_MESSAGES = 8          # キュー項目に含める直前の文脈の件数
 CONTEXT_CHARS = 300           # 文脈1件の最大文字数
 MAX_REPLY_CHARS = 2000        # Discordの投稿上限
+MAX_OPS_PER_REQUEST = 6       # /relay/ops で1回に実行できる操作数（ChatOpsの上限と揃える）
 FLAG_CACHE_SECONDS = 2        # /relay/flag の結果キャッシュ（負荷対策）
 FLAG_RATE_LIMIT = 120         # /relay/flag の1分あたりIP別リクエスト上限
+QUIZ_FILE_DEFAULT = Path(__file__).parent.parent / "relay_quiz.json"
+QUIZ_MAX_CHOICES = 6          # リアクションで選べる選択肢の上限
+QUIZ_ROLE_CORRECT = 20        # 対象ロールの正解時
+QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
+QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
+KYOTE_MAX_SCENARIO_CHARS = 1000  # /kyote create のシナリオ上限
+KYOTE_SECTIONS = ("第1問A", "第1問B", "第2問", "第3問", "第4問A", "第4問B", "第5問", "第6問A", "第6問B")
+KYOTE_DIFFICULTIES = ("易", "標準", "難")
 
 STATE_PENDING = "pending"
 STATE_PROCESSING = "processing"
@@ -54,12 +116,50 @@ STATE_DONE = "done"
 STATE_FALLBACK_DONE = "fallback_done"
 STATE_FAILED = "failed"
 
+# ---- 読み上げ（TTS） ----
+TTS_QUEUE_FILE_DEFAULT = Path(__file__).parent.parent / "tts_queue.json"
+TTS_MAX_QUEUE_LIMIT = 5       # 1回の取得で渡す最大件数
+TTS_LEASE_SECONDS = 600       # processing のまま放置されたジョブを pending に戻すまでの時間
+TTS_STALE_SECONDS = 300       # pending のまま生成が始まらないジョブを失敗にするまでの時間
+TTS_MAX_TEXT_CHARS = 200      # 読み上げ対象の最大文字数
+TTS_DEFAULT_STYLE_ID = 10     # 雨晴はう ノーマル
+TTS_FALLBACK_STYLE_IDS = (1, 3, 5, 7, 10)  # デーモン未報告時に使えるスタイル（ずんだもん全種＋雨晴はう）
+TTS_MAX_STYLE_ID = 999
+TTS_MODELS_FILE_DEFAULT = Path(__file__).parent.parent / "tts_models.json"
+TTS_MAX_MODELS = 29           # voicevox_vvm 0.17.1 の全モデル数
+_MODEL_NAME_RE = re.compile(r"^(n0|s0|[0-9]{1,2})\.vvm$")
+TTS_MAX_AUDIO_BYTES = 8 * 1024 * 1024   # Discordの添付上限に合わせた受け入れ上限
+TTS_AUDIO_EXTENSIONS = {".ogg", ".opus", ".mp3", ".wav", ".m4a"}
+
 
 def key_matches(provided: str | None, expected: str | None) -> bool:
     """リレー用キーの照合（タイミング攻撃を避けるため定数時間比較）。"""
     if not provided or not expected:
         return False
     return hmac.compare_digest(provided, expected)
+
+
+def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str | None,
+                         image: bool, daily_pool: bool, guild_id, channel_id,
+                         author_id, author: str, created_at: str) -> dict:
+    """`/kyote create` の入力を連携先へ渡す形に整える。"""
+    return {
+        "scenario": scenario.strip()[:KYOTE_MAX_SCENARIO_CHARS],
+        "section": section or "auto",
+        "difficulty": difficulty or "標準",
+        "image": bool(image),
+        "daily_pool": bool(daily_pool),
+        "guild_id": str(guild_id or ""),
+        "channel_id": str(channel_id or ""),
+        "author_id": str(author_id),
+        "author": author,
+        "created_at": created_at,
+    }
+
+
+def kyote_create_content(payload: dict) -> str:
+    """リレー項目の content に入れる、連携先が判別できる文字列。"""
+    return "[[KYOTE_CREATE]] " + json.dumps(payload, ensure_ascii=False)
 
 
 class RelayQueue:
@@ -172,6 +272,15 @@ class RelayQueue:
             event_id, {STATE_PENDING, STATE_PROCESSING}, state, claimed_at=None)
 
 
+class OpsError(Exception):
+    """リレー操作の実行側が返す、HTTPステータス付きの失敗。"""
+
+    def __init__(self, status: int, payload: dict):
+        super().__init__(payload.get("error", "ops error"))
+        self.status = status
+        self.payload = payload
+
+
 class RelayService:
     """APIの本体。HTTP層から切り離してあるので、投稿処理を差し替えてテストできる。
 
@@ -196,6 +305,8 @@ class RelayService:
             "content": item.get("content", ""),
             "created_at": item.get("created_at", ""),
             "context": item.get("context", []),
+            "kind": item.get("kind", "mention"),
+            "payload": item.get("payload", {}),
         } for item in items]
 
     async def reply(self, event_id, text, reaction=None) -> tuple[int, dict]:
@@ -231,6 +342,438 @@ class RelayService:
             return 409, {"error": "not processing", "state": item.get("state")}
         return 200, {"ok": True}
 
+    async def ops(self, event_id, operations, executor) -> tuple[int, dict]:
+        """連携先Claudeが解釈したBot操作を実行する。
+
+        executor: async (item, operations) -> (実行件数, 却下した操作名)。
+        結果の投稿は executor 側（ChatOps）が元のメンションへの返信で行う。
+        1件でも実行できたら項目を done に閉じる（フォールバックを止める）。
+        """
+        if not isinstance(operations, list) or not operations:
+            return 400, {"error": "operations is required"}
+        if len(operations) > MAX_OPS_PER_REQUEST:
+            return 400, {"error": "too many operations"}
+        item = await self.queue.get(str(event_id))
+        if item is None:
+            return 404, {"error": "unknown event_id"}
+        if item.get("state") != STATE_PROCESSING:
+            return 409, {"error": "not processing", "state": item.get("state")}
+        try:
+            executed, rejected = await executor(item, operations)
+        except OpsError as error:
+            return error.status, error.payload
+        except Exception:
+            LOGGER.exception("リレー操作の実行に失敗しました (event_id=%s)", event_id)
+            return 502, {"error": "failed to execute"}
+        if executed == 0:
+            return 400, {"error": "no valid operations", "rejected": rejected}
+        await self.queue.silent(str(event_id))
+        return 200, {"ok": True, "executed": executed, "rejected": rejected}
+
+
+class TtsQueue:
+    """読み上げジョブのキュー。RelayQueue と同じ流儀（JSON永続化・状態遷移）。
+
+    状態: pending → processing → done / failed。
+    生成デーモンが落ちてもリース切れで pending に戻り、ジョブは失われない。
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._items: dict[str, dict] = {}
+        self._lock = asyncio.Lock()
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for item in data.get("items", []):
+            if isinstance(item, dict) and item.get("job_id"):
+                self._items[str(item["job_id"])] = item
+
+    def _save(self):
+        text = json.dumps({"items": list(self._items.values())},
+                          ensure_ascii=False, indent=1)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def has_pending(self) -> bool:
+        return any(item.get("state") == STATE_PENDING
+                   for item in self._items.values())
+
+    async def enqueue(self, item: dict) -> bool:
+        """ジョブを追加する。同じ job_id が既にあれば追加しない（重複排除）。"""
+        job_id = str(item["job_id"])
+        async with self._lock:
+            if job_id in self._items:
+                return False
+            stored = dict(item)
+            stored["state"] = STATE_PENDING
+            stored["enqueued_at"] = time.time()
+            stored["claimed_at"] = None
+            self._items[job_id] = stored
+            self._save()
+            return True
+
+    async def claim(self, limit: int) -> list[dict]:
+        """古い pending から最大 limit 件を processing にして返す（リース切れは戻す）。"""
+        limit = max(1, min(int(limit), TTS_MAX_QUEUE_LIMIT))
+        now = time.time()
+        async with self._lock:
+            for item in self._items.values():
+                if (item.get("state") == STATE_PROCESSING
+                        and item.get("claimed_at")
+                        and now - item["claimed_at"] >= TTS_LEASE_SECONDS):
+                    item["state"] = STATE_PENDING
+                    item["claimed_at"] = None
+            pending = [item for item in self._items.values()
+                       if item.get("state") == STATE_PENDING]
+            pending.sort(key=lambda item: item.get("enqueued_at", 0))
+            claimed = pending[:limit]
+            for item in claimed:
+                item["state"] = STATE_PROCESSING
+                item["claimed_at"] = now
+            if claimed:
+                self._save()
+            return [dict(item) for item in claimed]
+
+    async def get(self, job_id: str) -> dict | None:
+        item = self._items.get(str(job_id))
+        return dict(item) if item is not None else None
+
+    async def _transition(self, job_id: str, from_states, to_state: str,
+                          **fields) -> dict | None:
+        async with self._lock:
+            item = self._items.get(str(job_id))
+            if item is None or item.get("state") not in from_states:
+                return None
+            item["state"] = to_state
+            item.update(fields)
+            self._save()
+            return dict(item)
+
+    async def complete(self, job_id: str, result_message_id: str) -> dict | None:
+        return await self._transition(
+            job_id, {STATE_PROCESSING}, STATE_DONE,
+            result_message_id=str(result_message_id), claimed_at=None)
+
+    async def fail(self, job_id: str, reason: str = "") -> dict | None:
+        return await self._transition(
+            job_id, {STATE_PROCESSING}, STATE_FAILED,
+            reason=str(reason)[:200], claimed_at=None)
+
+    async def release(self, job_id: str) -> dict | None:
+        return await self._transition(
+            job_id, {STATE_PROCESSING}, STATE_PENDING, claimed_at=None)
+
+    async def expire_stale(self, stale_seconds: int = TTS_STALE_SECONDS) -> list[dict]:
+        """pending のまま stale_seconds を過ぎたジョブを failed にして返す。"""
+        now = time.time()
+        expired = []
+        async with self._lock:
+            for item in self._items.values():
+                if (item.get("state") == STATE_PENDING
+                        and now - item.get("enqueued_at", now) >= stale_seconds):
+                    item["state"] = STATE_FAILED
+                    item["reason"] = "timeout"
+                    expired.append(dict(item))
+            if expired:
+                self._save()
+        return expired
+
+
+class TtsService:
+    """TTS APIの本体。投稿処理を差し替えてテストできるようHTTP層と分離する。
+
+    deliver: async (item, filename, data) -> 投稿したメッセージのID（文字列）
+    notify:  async (item, text) -> None（失敗・タイムアウトの通知。ベストエフォート）
+    """
+
+    def __init__(self, queue: TtsQueue, deliver, notify):
+        self.queue = queue
+        self.deliver = deliver
+        self.notify = notify
+
+    async def flag(self) -> dict:
+        return {"pending": self.queue.has_pending()}
+
+    async def fetch_queue(self, limit: int) -> list[dict]:
+        items = await self.queue.claim(limit)
+        return [{
+            "job_id": item["job_id"],
+            "channel_id": item.get("channel_id", ""),
+            "author_id": item.get("author_id", ""),
+            "author": item.get("author", ""),
+            "text": item.get("text", ""),
+            "style_id": item.get("style_id", TTS_DEFAULT_STYLE_ID),
+            "created_at": item.get("created_at", ""),
+        } for item in items]
+
+    async def deliver_audio(self, job_id, filename, data: bytes) -> tuple[int, dict]:
+        if not filename or Path(filename).suffix.lower() not in TTS_AUDIO_EXTENSIONS:
+            return 400, {"error": "unsupported audio file"}
+        if not data:
+            return 400, {"error": "empty audio"}
+        if len(data) > TTS_MAX_AUDIO_BYTES:
+            return 413, {"error": "audio too large"}
+        item = await self.queue.get(str(job_id))
+        if item is None:
+            return 404, {"error": "unknown job_id"}
+        if item.get("state") != STATE_PROCESSING:
+            return 409, {"error": "not processing", "state": item.get("state")}
+        try:
+            result_id = await self.deliver(item, Path(filename).name, data)
+        except Exception:
+            LOGGER.exception("読み上げ音声の投稿に失敗しました (job_id=%s)", job_id)
+            return 502, {"error": "failed to post"}
+        await self.queue.complete(str(job_id), result_id)
+        return 200, {"ok": True, "message_id": str(result_id)}
+
+    async def fail(self, job_id, reason: str = "") -> tuple[int, dict]:
+        item = await self.queue.get(str(job_id))
+        if item is None:
+            return 404, {"error": "unknown job_id"}
+        if await self.queue.fail(str(job_id), reason) is None:
+            return 409, {"error": "not processing", "state": item.get("state")}
+        await self._notify_safely(item, "読み上げの生成に失敗しました。")
+        return 200, {"ok": True}
+
+    async def expire_stale(self) -> list[dict]:
+        expired = await self.queue.expire_stale()
+        for item in expired:
+            await self._notify_safely(
+                item, "読み上げの生成がタイムアウトしました（生成サーバーが応答しません）。")
+        return expired
+
+    async def _notify_safely(self, item: dict, text: str):
+        try:
+            await self.notify(item, text)
+        except Exception:
+            LOGGER.debug("読み上げの通知に失敗しました", exc_info=True)
+
+
+def valid_model_names(models) -> list[str] | None:
+    """desired として受け付けるモデル名一覧を検証し、正規化して返す。不正なら None。
+
+    受け付けるのは voicevox_vvm の配布名（0.vvm 〜 26.vvm、n0.vvm、s0.vvm）だけ。
+    生成デーモンはこの一覧の名前しかダウンロードしない。
+    """
+    if not isinstance(models, list) or len(models) > TTS_MAX_MODELS:
+        return None
+    cleaned = []
+    for name in models:
+        if not isinstance(name, str) or not _MODEL_NAME_RE.match(name):
+            return None
+        if name not in cleaned:
+            cleaned.append(name)
+    return cleaned
+
+
+class TtsModelStore:
+    """読み上げモデルの「希望一覧（desired）」とデーモンの「報告（reported）」。
+
+    desired は連携先Claudeが設定し、生成デーモンが取得して自分のVMの
+    モデル置き場をそれに合わせ、読み込めたモデルとスタイルを reported に返す。
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._desired: list[str] = ["0.vvm"]
+        self._reported: dict | None = None
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        desired = valid_model_names(data.get("desired"))
+        if desired is not None:
+            self._desired = desired
+        reported = data.get("reported")
+        if isinstance(reported, dict):
+            self._reported = reported
+
+    def _save(self):
+        text = json.dumps({"desired": self._desired, "reported": self._reported},
+                          ensure_ascii=False, indent=1)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def snapshot(self) -> dict:
+        return {"desired": list(self._desired), "reported": self._reported}
+
+    def set_desired(self, models: list[str]) -> list[str]:
+        self._desired = list(models)
+        self._save()
+        return list(self._desired)
+
+    def set_reported(self, installed, styles, error: str = "") -> dict:
+        self._reported = {
+            "installed": [str(m) for m in installed],
+            "styles": sorted({int(s) for s in styles}),
+            "error": str(error)[:200],
+            "updated_at": datetime.now(JST).isoformat(),
+        }
+        self._save()
+        return dict(self._reported)
+
+    def reported_styles(self) -> list[int] | None:
+        """デーモンが報告した利用可能スタイル。未報告なら None。"""
+        if not self._reported:
+            return None
+        styles = self._reported.get("styles")
+        return [int(s) for s in styles] if isinstance(styles, list) else None
+
+
+def _quiz_id(value) -> str | None:
+    text = str(value or "").strip()
+    return text if text.isdigit() else None
+
+
+def _quiz_points(value, default: int) -> int | None:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if -100 <= value <= 100 else None
+
+
+def quiz_choice_from_emoji(emoji: str, choices: list[str]) -> str | None:
+    """リアクション絵文字を選択肢ラベルへ対応付ける。"""
+    text = str(emoji or "").replace("\ufe0f", "")
+    digit_map = {
+        "1\u20e3": "1", "2\u20e3": "2", "3\u20e3": "3",
+        "4\u20e3": "4", "5\u20e3": "5", "6\u20e3": "6",
+    }
+    letter_map = {
+        "\U0001F1E6": "A", "\U0001F1E7": "B",
+        "\U0001F1E8": "C", "\U0001F1E9": "D",
+        "\U0001F1EA": "E", "\U0001F1EB": "F",
+    }
+    label = digit_map.get(text) or letter_map.get(text) or text.strip().upper()
+    return label if label in choices else None
+
+
+def quiz_delta(has_role: bool, correct: bool, quiz: dict) -> int:
+    if not has_role:
+        return int(quiz.get("other_points", QUIZ_OTHER_POINTS))
+    if correct:
+        return int(quiz.get("role_correct", QUIZ_ROLE_CORRECT))
+    return int(quiz.get("role_wrong", QUIZ_ROLE_WRONG))
+
+
+class ListeningQuizStore:
+    """リスニングクイズの登録と回答済み記録。JSONファイルに永続化する。"""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._quizzes: dict[str, dict] = {}
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        quizzes = data.get("quizzes") if isinstance(data, dict) else None
+        if isinstance(quizzes, dict):
+            self._quizzes = {str(k): v for k, v in quizzes.items()
+                             if isinstance(v, dict)}
+
+    def _save(self):
+        text = json.dumps({"quizzes": self._quizzes}, ensure_ascii=False, indent=1)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def register(self, body: dict) -> tuple[int, dict]:
+        guild_id = _quiz_id(body.get("guild_id"))
+        channel_id = _quiz_id(body.get("channel_id"))
+        message_id = _quiz_id(body.get("message_id"))
+        role_id = _quiz_id(body.get("role_id"))
+        question_id = str(body.get("question_id") or "").strip()
+        choices_raw = body.get("choices")
+        correct_label = str(body.get("correct_label") or "").strip()
+        if not guild_id or not channel_id or not message_id or not role_id:
+            return 400, {"error": "guild_id, channel_id, message_id and role_id are required"}
+        if not question_id or len(question_id) > 32:
+            return 400, {"error": "question_id is required"}
+        if not isinstance(choices_raw, list) or not 2 <= len(choices_raw) <= QUIZ_MAX_CHOICES:
+            return 400, {"error": "choices must contain 2 to 6 labels"}
+        choices = [str(c).strip() for c in choices_raw]
+        if any(not c or len(c) > 8 for c in choices) or len(set(choices)) != len(choices):
+            return 400, {"error": "choices must be unique short labels"}
+        if correct_label not in choices:
+            return 400, {"error": "correct_label must be one of choices"}
+        role_correct = _quiz_points(body.get("role_correct"), QUIZ_ROLE_CORRECT)
+        role_wrong = _quiz_points(body.get("role_wrong"), QUIZ_ROLE_WRONG)
+        other_points = _quiz_points(body.get("other_points"), QUIZ_OTHER_POINTS)
+        if role_correct is None or role_wrong is None or other_points is None:
+            return 400, {"error": "points must be integers from -100 to 100"}
+        expires_at = str(body.get("expires_at") or "").strip()
+        if expires_at:
+            try:
+                datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            except ValueError:
+                return 400, {"error": "expires_at must be an ISO 8601 datetime"}
+        existing = self._quizzes.get(message_id, {})
+        self._quizzes[message_id] = {
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "message_id": message_id,
+            "question_id": question_id,
+            "choices": choices,
+            "correct_label": correct_label,
+            "role_id": role_id,
+            "role_correct": role_correct,
+            "role_wrong": role_wrong,
+            "other_points": other_points,
+            "expires_at": expires_at,
+            "answers": existing.get("answers", {}) if isinstance(existing.get("answers"), dict) else {},
+            "created_at": datetime.now(JST).isoformat(),
+        }
+        self._save()
+        return 200, {"ok": True, "message_id": message_id, "question_id": question_id}
+
+    def get(self, message_id: str) -> dict | None:
+        quiz = self._quizzes.get(str(message_id))
+        return quiz if isinstance(quiz, dict) else None
+
+    def is_expired(self, quiz: dict, now: datetime | None = None) -> bool:
+        expires_at = str(quiz.get("expires_at") or "").strip()
+        if not expires_at:
+            return False
+        try:
+            expires = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=JST)
+        return (now or datetime.now(JST)) >= expires
+
+    def has_answered(self, message_id: str, user_id: str) -> bool:
+        quiz = self.get(message_id)
+        return bool(quiz and str(user_id) in quiz.get("answers", {}))
+
+    def record_answer(self, message_id: str, user_id: str, choice: str,
+                      correct: bool, delta: int) -> bool:
+        quiz = self.get(message_id)
+        if quiz is None or self.has_answered(message_id, user_id):
+            return False
+        quiz.setdefault("answers", {})[str(user_id)] = {
+            "choice": choice,
+            "correct": bool(correct),
+            "delta": int(delta),
+            "answered_at": datetime.now(JST).isoformat(),
+        }
+        self._save()
+        return True
+
 
 class RelayBridge(commands.Cog):
     """キューの保持とリレーAPIの公開、Discordへの投稿を担う Cog。"""
@@ -251,35 +794,69 @@ class RelayBridge(commands.Cog):
         queue_path = setting("RELAY_QUEUE_PATH", str(QUEUE_FILE_DEFAULT))
         self.queue = RelayQueue(queue_path)
         self.service = RelayService(self.queue, self._post_reply)
+        self.tts_key = setting("TTS_KEY").strip()
+        tts_queue_path = setting("TTS_QUEUE_PATH", str(TTS_QUEUE_FILE_DEFAULT))
+        self.tts_queue = TtsQueue(tts_queue_path)
+        self.tts_service = TtsService(self.tts_queue, self._post_audio,
+                                      self._post_notice)
+        tts_models_path = setting("TTS_MODELS_PATH", str(TTS_MODELS_FILE_DEFAULT))
+        self.tts_models = TtsModelStore(tts_models_path)
+        quiz_path = setting("RELAY_QUIZ_PATH", str(QUIZ_FILE_DEFAULT))
+        self.quiz_store = ListeningQuizStore(quiz_path)
+        self._quiz_lock = asyncio.Lock()
         self.enabled = False
+        self.tts_enabled = False
         self._runner: web.AppRunner | None = None
         self._flag_cache: tuple[float, bool] = (0.0, False)
         self._flag_hits: dict[str, list[float]] = {}
+        self._tts_flag_cache: tuple[float, bool] = (0.0, False)
+        self._tts_flag_hits: dict[str, list[float]] = {}
 
     async def cog_load(self):
-        if not self.key:
-            LOGGER.info("RELAY_KEY が未設定のため、リレーは無効です")
+        if not self.key and not self.tts_key:
+            LOGGER.info("RELAY_KEY / TTS_KEY が未設定のため、ブリッジは無効です")
             return
-        app = web.Application()
-        app.router.add_get("/relay/flag", self._handle_flag)
-        app.router.add_get("/relay/queue", self._handle_queue)
-        app.router.add_post("/relay/reply", self._handle_reply)
-        app.router.add_post("/relay/silent", self._handle_silent)
-        app.router.add_post("/relay/release", self._handle_release)
+        app = web.Application(client_max_size=TTS_MAX_AUDIO_BYTES + 1024 * 1024)
+        if self.key:
+            app.router.add_get("/relay/flag", self._handle_flag)
+            app.router.add_get("/relay/queue", self._handle_queue)
+            app.router.add_post("/relay/reply", self._handle_reply)
+            app.router.add_post("/relay/silent", self._handle_silent)
+            app.router.add_post("/relay/release", self._handle_release)
+            app.router.add_post("/relay/ops", self._handle_ops)
+            app.router.add_post("/relay/quiz/register", self._handle_quiz_register)
+            app.router.add_post("/tts/enqueue", self._handle_tts_enqueue)
+        if self.tts_key:
+            app.router.add_get("/tts/flag", self._handle_tts_flag)
+            app.router.add_get("/tts/queue", self._handle_tts_queue)
+            app.router.add_post("/tts/audio", self._handle_tts_audio)
+            app.router.add_post("/tts/fail", self._handle_tts_fail)
+            app.router.add_post("/tts/models/report", self._handle_tts_models_report)
+        if self.key or self.tts_key:
+            app.router.add_get("/tts/models", self._handle_tts_models_get)
+        if self.key:
+            app.router.add_post("/tts/models/desired", self._handle_tts_models_desired)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         try:
             await web.TCPSite(self._runner, "0.0.0.0", self.port).start()
         except OSError:
-            LOGGER.exception("リレーAPIのポート %s を開けませんでした", self.port)
+            LOGGER.exception("ブリッジAPIのポート %s を開けませんでした", self.port)
             await self._runner.cleanup()
             self._runner = None
             return
-        self.enabled = True
-        LOGGER.info("リレーAPIを開始しました (port=%s)", self.port)
+        self.enabled = bool(self.key)
+        self.tts_enabled = bool(self.tts_key)
+        if self.tts_enabled:
+            self._tts_stale_loop.start()
+        LOGGER.info("ブリッジAPIを開始しました (port=%s, relay=%s, tts=%s)",
+                    self.port, self.enabled, self.tts_enabled)
 
     async def cog_unload(self):
         self.enabled = False
+        self.tts_enabled = False
+        if self._tts_stale_loop.is_running():
+            self._tts_stale_loop.cancel()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -310,6 +887,22 @@ class RelayBridge(commands.Cog):
             "content": question,
             "created_at": message.created_at.astimezone(JST).isoformat(),
             "context": context,
+        })
+
+    async def enqueue_kyote_create(self, ack_message: discord.Message,
+                                   payload: dict) -> bool:
+        """`/kyote create` の依頼をリレーキューへ保存する。"""
+        return await self.queue.enqueue({
+            "event_id": str(ack_message.id),
+            "kind": "kyote_create",
+            "payload": payload,
+            "guild_id": payload.get("guild_id", ""),
+            "channel_id": payload.get("channel_id", ""),
+            "author_id": payload.get("author_id", ""),
+            "author": payload.get("author", ""),
+            "content": kyote_create_content(payload),
+            "created_at": payload.get("created_at", ""),
+            "context": [],
         })
 
     async def mark_fallback_done(self, message_id: int):
@@ -397,6 +990,430 @@ class RelayBridge(commands.Cog):
             return web.json_response({"error": "event_id is required"}, status=400)
         status, payload = await self.service.release(body["event_id"])
         return web.json_response(payload, status=status)
+
+    async def _handle_ops(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None or not body.get("event_id"):
+            return web.json_response({"error": "event_id is required"}, status=400)
+        status, payload = await self.service.ops(
+            body["event_id"], body.get("operations"), self._execute_ops)
+        return web.json_response(payload, status=status)
+
+    async def _execute_ops(self, item: dict, operations):
+        """元のメンションを取得し、ChatOps に操作を実行させる。
+
+        実行主体はあくまでメンションの発言者本人（ChatOps が message.author で
+        判定する）。結果は ChatOps が元のメンションへの返信で投稿する。
+        """
+        channel = self.bot.get_channel(int(item["channel_id"]))
+        if channel is None:
+            channel = await self.bot.fetch_channel(int(item["channel_id"]))
+        try:
+            message = await channel.fetch_message(int(item["event_id"]))
+        except discord.HTTPException:
+            raise OpsError(404, {"error": "message not found"})
+        if message.guild is None:
+            raise OpsError(400, {"error": "message is not in a guild"})
+        ops_cog = self.bot.get_cog("ChatOps")
+        if ops_cog is None:
+            raise OpsError(503, {"error": "chat operations are unavailable"})
+        return await ops_cog.run_relay_operations(message, operations)
+
+    async def _handle_quiz_register(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "json body is required"}, status=400)
+        status, payload = self.quiz_store.register(body)
+        return web.json_response(payload, status=status)
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        if not self.enabled or payload.guild_id is None:
+            return
+        if self.bot.user is not None and payload.user_id == self.bot.user.id:
+            return
+        quiz = self.quiz_store.get(str(payload.message_id))
+        if quiz is None or self.quiz_store.is_expired(quiz):
+            return
+        if str(payload.channel_id) != str(quiz.get("channel_id")):
+            return
+        if str(payload.guild_id) != str(quiz.get("guild_id")):
+            return
+        choice = quiz_choice_from_emoji(str(payload.emoji), list(quiz.get("choices", [])))
+        if choice is None:
+            return
+        async with self._quiz_lock:
+            if self.quiz_store.has_answered(str(payload.message_id), str(payload.user_id)):
+                return
+            guild = self.bot.get_guild(payload.guild_id)
+            if guild is None:
+                try:
+                    guild = await self.bot.fetch_guild(payload.guild_id)
+                except discord.HTTPException:
+                    return
+            member = payload.member or guild.get_member(payload.user_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(payload.user_id)
+                except discord.HTTPException:
+                    return
+            if getattr(member, "bot", False):
+                return
+            has_role = any(str(role.id) == str(quiz.get("role_id"))
+                           for role in getattr(member, "roles", []))
+            correct = choice == str(quiz.get("correct_label"))
+            delta = quiz_delta(has_role, correct, quiz)
+            affinity = self.bot.get_cog("Affinity")
+            if affinity is None:
+                LOGGER.warning("リスニングクイズの好感度Cogが見つかりません")
+                return
+            now = datetime.now(JST)
+            note = json.dumps({
+                "question_id": quiz.get("question_id"),
+                "choice": choice,
+                "correct": correct,
+                "has_role": has_role,
+            }, ensure_ascii=False)
+            applied = affinity._add(
+                payload.user_id, delta, "quiz", now,
+                ref_id=int(payload.message_id), note=note, capped=False)
+            if applied == 0:
+                return
+            if not self.quiz_store.record_answer(
+                    str(payload.message_id), str(payload.user_id), choice, correct, applied):
+                return
+            result = "⭕ 正解！" if correct else "❌ 不正解。"
+            text = (f"<@{payload.user_id}> {result} "
+                    f"{quiz.get('question_id')}の好感度 {applied:+d}pt")
+            try:
+                channel = self.bot.get_channel(payload.channel_id)
+                if channel is None:
+                    channel = await self.bot.fetch_channel(payload.channel_id)
+                message = await channel.fetch_message(payload.message_id)
+                await message.reply(
+                    content=text,
+                    allowed_mentions=discord.AllowedMentions(
+                        everyone=False, users=True, roles=False, replied_user=False))
+            except discord.HTTPException:
+                LOGGER.exception("リスニングクイズの結果投稿に失敗しました")
+
+
+    # ---------- 共テオリジナル問題 ----------
+
+    kyote = app_commands.Group(
+        name="kyote", description="共通テスト英語リスニングのオリジナル問題", guild_only=True)
+
+    @kyote.command(
+        name="create",
+        description="大まかなシナリオから共テ仕様のオリジナル問題を作成します")
+    @app_commands.describe(
+        scenario="大まかなシナリオ（1000文字まで）",
+        section="大問（任意）",
+        difficulty="難易度（任意）",
+        image="図やグラフを使う問題にするか（任意）",
+        daily_pool="毎日配信の候補に入れるか（任意・既定は入れる）")
+    @app_commands.choices(
+        section=[app_commands.Choice(name=name, value=name) for name in KYOTE_SECTIONS],
+        difficulty=[app_commands.Choice(name=name, value=name) for name in KYOTE_DIFFICULTIES])
+    async def kyote_create(self, interaction: discord.Interaction,
+                           scenario: app_commands.Range[str, 1, KYOTE_MAX_SCENARIO_CHARS],
+                           section: str | None = None,
+                           difficulty: str | None = None,
+                           image: bool = False,
+                           daily_pool: bool = True):
+        if not self.enabled:
+            await interaction.response.send_message(
+                "連携は現在無効です。", ephemeral=True)
+            return
+        scenario = (scenario or "").strip()
+        if not scenario:
+            await interaction.response.send_message(
+                "シナリオが空です。", ephemeral=True)
+            return
+        await interaction.response.defer()
+        ack = await interaction.followup.send("🎧 共テオリジナル問題を作成しています…")
+        payload = kyote_create_payload(
+            scenario=scenario,
+            section=section,
+            difficulty=difficulty,
+            image=image,
+            daily_pool=daily_pool,
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            author_id=interaction.user.id,
+            author=interaction.user.display_name,
+            created_at=datetime.now(JST).isoformat())
+        if not await self.enqueue_kyote_create(ack, payload):
+            await ack.edit(content="受け付けに失敗しました。少し待ってからもう一度試してください。")
+
+    # ---------- 読み上げ（TTS） ----------
+
+    @app_commands.command(
+        name="tts",
+        description="文章を音声ファイルに変換して投稿します（VOICEVOX・生成は少し時間がかかります）")
+    @app_commands.describe(text="読み上げる文章（200文字まで）",
+                           style="声のスタイル番号（任意。既定は 10=雨晴はう ノーマル）")
+    async def tts(self, interaction: discord.Interaction, text: str,
+                  style: int = TTS_DEFAULT_STYLE_ID):
+        if not self.tts_enabled:
+            await interaction.response.send_message(
+                "読み上げは現在無効です。", ephemeral=True)
+            return
+        text = (text or "").strip()
+        if not text:
+            await interaction.response.send_message(
+                "文章が空です。", ephemeral=True)
+            return
+        if len(text) > TTS_MAX_TEXT_CHARS:
+            await interaction.response.send_message(
+                f"文章が長すぎます（{TTS_MAX_TEXT_CHARS}文字まで）。", ephemeral=True)
+            return
+        if not 0 <= style <= TTS_MAX_STYLE_ID:
+            await interaction.response.send_message(
+                "スタイル番号が範囲外です。", ephemeral=True)
+            return
+        available = self.tts_models.reported_styles()
+        if available is None:
+            available = list(TTS_FALLBACK_STYLE_IDS)
+        if style not in available:
+            await interaction.response.send_message(
+                f"その声は現在使えません（使えるスタイル: {', '.join(str(s) for s in available)}）。",
+                ephemeral=True)
+            return
+        await interaction.response.defer()
+        ack = await interaction.followup.send("🔊 読み上げを生成しています…")
+        await self.tts_queue.enqueue({
+            "job_id": str(interaction.id),
+            "guild_id": str(interaction.guild_id or ""),
+            "channel_id": str(interaction.channel_id or ""),
+            "message_id": str(ack.id),
+            "author_id": str(interaction.user.id),
+            "author": interaction.user.display_name,
+            "text": text,
+            "style_id": int(style),
+            "created_at": datetime.now(JST).isoformat(),
+        })
+
+    @tasks.loop(seconds=60)
+    async def _tts_stale_loop(self):
+        await self.tts_service.expire_stale()
+
+    async def _post_audio(self, item: dict, filename: str, data: bytes) -> str:
+        channel = self.bot.get_channel(int(item["channel_id"]))
+        if channel is None:
+            channel = await self.bot.fetch_channel(int(item["channel_id"]))
+        file = discord.File(io.BytesIO(data), filename=filename)
+        target_id = item.get("message_id")
+        if target_id:
+            try:
+                target = await channel.fetch_message(int(target_id))
+                sent = await target.reply(file=file)
+                return str(sent.id)
+            except (discord.HTTPException, ValueError):
+                pass  # 返信先が消えている場合は通常投稿に切り替える
+        sent = await channel.send(file=file)
+        return str(sent.id)
+
+    async def _post_notice(self, item: dict, text: str):
+        channel = self.bot.get_channel(int(item["channel_id"]))
+        if channel is None:
+            channel = await self.bot.fetch_channel(int(item["channel_id"]))
+        target_id = item.get("message_id")
+        if target_id:
+            try:
+                target = await channel.fetch_message(int(target_id))
+                await target.reply(content=text)
+                return
+            except (discord.HTTPException, ValueError):
+                pass
+        await channel.send(text)
+
+    # ---------- TTS HTTPハンドラ ----------
+
+    def _tts_authorized(self, request: web.Request) -> bool:
+        return key_matches(request.headers.get("X-Tts-Key"), self.tts_key)
+
+    async def _handle_tts_flag(self, request: web.Request) -> web.Response:
+        now = time.monotonic()
+        ip = request.remote or "?"
+        hits = [t for t in self._tts_flag_hits.get(ip, []) if now - t < 60]
+        if len(hits) >= FLAG_RATE_LIMIT:
+            return web.json_response({"error": "rate limited"}, status=429)
+        hits.append(now)
+        self._tts_flag_hits[ip] = hits
+        cached_at, value = self._tts_flag_cache
+        if now - cached_at >= FLAG_CACHE_SECONDS:
+            value = self.tts_queue.has_pending()
+            self._tts_flag_cache = (now, value)
+        return web.json_response({"pending": value})
+
+    async def _handle_tts_queue(self, request: web.Request) -> web.Response:
+        if not self._tts_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            limit = int(request.query.get("limit", TTS_MAX_QUEUE_LIMIT))
+        except ValueError:
+            limit = TTS_MAX_QUEUE_LIMIT
+        return web.json_response(await self.tts_service.fetch_queue(limit))
+
+    async def _handle_tts_audio(self, request: web.Request) -> web.Response:
+        if not self._tts_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        job_id = None
+        filename = None
+        data = b""
+        try:
+            reader = await request.multipart()
+            async for part in reader:
+                if part.name == "job_id":
+                    job_id = await part.text()
+                elif part.name == "file":
+                    filename = part.filename
+                    chunks = []
+                    size = 0
+                    while True:
+                        chunk = await part.read_chunk(64 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > TTS_MAX_AUDIO_BYTES:
+                            return web.json_response(
+                                {"error": "audio too large"}, status=413)
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+        except Exception:
+            return web.json_response({"error": "invalid multipart"}, status=400)
+        if not job_id:
+            return web.json_response({"error": "job_id is required"}, status=400)
+        status, payload = await self.tts_service.deliver_audio(
+            job_id, filename, data)
+        return web.json_response(payload, status=status)
+
+    async def _handle_tts_fail(self, request: web.Request) -> web.Response:
+        if not self._tts_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None or not body.get("job_id"):
+            return web.json_response({"error": "job_id is required"}, status=400)
+        status, payload = await self.tts_service.fail(
+            body["job_id"], str(body.get("reason") or ""))
+        return web.json_response(payload, status=status)
+
+    async def _post_tts_ack(self, channel_id: str, event_id: str) -> str:
+        channel = self.bot.get_channel(int(channel_id))
+        if channel is None:
+            channel = await self.bot.fetch_channel(int(channel_id))
+        try:
+            target = await channel.fetch_message(int(event_id))
+            sent = await target.reply(content="🔊 読み上げを生成しています…")
+        except (discord.HTTPException, ValueError, AttributeError):
+            sent = await channel.send("🔊 読み上げを生成しています…")
+        return str(sent.id)
+
+    async def _handle_tts_enqueue(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        if not self.tts_enabled:
+            return web.json_response({"error": "tts disabled"}, status=503)
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "invalid json"}, status=400)
+        event_id = str(body.get("event_id") or "")
+        channel_id = str(body.get("channel_id") or "")
+        if not event_id.isdigit() or not channel_id.isdigit():
+            return web.json_response(
+                {"error": "event_id and channel_id are required"}, status=400)
+        existing = await self.tts_queue.get(event_id)
+        if existing is not None:
+            return web.json_response({
+                "ok": True,
+                "job_id": event_id,
+                "message_id": str(existing.get("message_id") or ""),
+                "duplicate": True,
+            })
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return web.json_response({"error": "text is required"}, status=400)
+        if len(text) > TTS_MAX_TEXT_CHARS:
+            return web.json_response(
+                {"error": f"text too long (max {TTS_MAX_TEXT_CHARS})"},
+                status=400)
+        raw_style = body.get("style_id", TTS_DEFAULT_STYLE_ID)
+        if isinstance(raw_style, bool):
+            return web.json_response({"error": "invalid style_id"}, status=400)
+        try:
+            style = int(raw_style)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "invalid style_id"}, status=400)
+        if not 0 <= style <= TTS_MAX_STYLE_ID:
+            return web.json_response({"error": "invalid style_id"}, status=400)
+        available = self.tts_models.reported_styles()
+        if available is None:
+            available = list(TTS_FALLBACK_STYLE_IDS)
+        if style not in available:
+            return web.json_response({
+                "error": "style unavailable",
+                "styles": available,
+            }, status=400)
+        try:
+            ack_id = await self._post_tts_ack(channel_id, event_id)
+        except Exception:
+            LOGGER.exception("読み上げ生成中メッセージの投稿に失敗しました")
+            ack_id = event_id
+        await self.tts_queue.enqueue({
+            "job_id": event_id,
+            "guild_id": str(body.get("guild_id") or ""),
+            "channel_id": channel_id,
+            "message_id": ack_id,
+            "author_id": str(body.get("author_id") or ""),
+            "author": str(body.get("author") or ""),
+            "text": text,
+            "style_id": style,
+            "created_at": datetime.now(JST).isoformat(),
+        })
+        return web.json_response(
+            {"ok": True, "job_id": event_id, "message_id": ack_id})
+
+    # ---------- TTSモデル管理ハンドラ ----------
+
+    async def _handle_tts_models_get(self, request: web.Request) -> web.Response:
+        if not (self._authorized(request) or self._tts_authorized(request)):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        return web.json_response(self.tts_models.snapshot())
+
+    async def _handle_tts_models_desired(self, request: web.Request) -> web.Response:
+        # desired の設定は連携先Claude（RELAY_KEY）のみ
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "invalid body"}, status=400)
+        models = valid_model_names(body.get("models"))
+        if models is None:
+            return web.json_response({"error": "invalid models"}, status=400)
+        return web.json_response({"desired": self.tts_models.set_desired(models)})
+
+    async def _handle_tts_models_report(self, request: web.Request) -> web.Response:
+        # 状態報告は生成デーモン（TTS_KEY）のみ
+        if not self._tts_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "invalid body"}, status=400)
+        installed = valid_model_names(body.get("installed"))
+        styles = body.get("styles")
+        if installed is None or not isinstance(styles, list):
+            return web.json_response({"error": "invalid report"}, status=400)
+        try:
+            reported = self.tts_models.set_reported(
+                installed, styles, str(body.get("error") or ""))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "invalid report"}, status=400)
+        return web.json_response({"reported": reported})
 
 
 async def setup(bot: commands.Bot):
