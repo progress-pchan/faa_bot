@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, patch
 
 from cogs import ai_reply as ar
 from cogs.ai_reply import AIReply
-from cogs.relay_bridge import RelayBridge, RelayQueue, RelayService, key_matches
+from cogs.relay_bridge import (OpsError, RelayBridge, RelayQueue, RelayService,
+                               key_matches, kyote_create_content,
+                               kyote_create_payload)
 
 
 def make_item(event_id="100", **overrides):
@@ -151,8 +153,33 @@ class RelayServiceTests(unittest.IsolatedAsyncioTestCase):
         item = await self.enqueue_and_claim()
         self.assertEqual(item["event_id"], "100")
         self.assertEqual(item["content"], "天気は？")
+        self.assertEqual(item["kind"], "mention")
+        self.assertEqual(item["payload"], {})
         self.assertNotIn("enqueued_at", item)
         self.assertNotIn("state", item)
+
+    async def test_fetch_queue_returns_kyote_payload(self):
+        payload = kyote_create_payload(
+            scenario="化石を落とす話", section="第3問", difficulty="難",
+            image=True, daily_pool=True, guild_id=1, channel_id=5,
+            author_id=7, author="質問者", created_at="2026-12-05T10:00:00+09:00")
+        await self.queue.enqueue(make_item(
+            "200", kind="kyote_create", payload=payload,
+            content=kyote_create_content(payload)))
+        items = await self.service.fetch_queue(10)
+        self.assertEqual(items[0]["kind"], "kyote_create")
+        self.assertEqual(items[0]["payload"]["scenario"], "化石を落とす話")
+        self.assertTrue(items[0]["content"].startswith("[[KYOTE_CREATE]] "))
+
+    def test_kyote_payload_defaults(self):
+        payload = kyote_create_payload(
+            scenario="  テスト  ", section=None, difficulty=None,
+            image=False, daily_pool=True, guild_id=None, channel_id=5,
+            author_id=7, author="質問者", created_at="2026-12-05T10:00:00+09:00")
+        self.assertEqual(payload["scenario"], "テスト")
+        self.assertEqual(payload["section"], "auto")
+        self.assertEqual(payload["difficulty"], "標準")
+        self.assertEqual(payload["guild_id"], "")
 
     async def test_reply_posts_and_completes(self):
         await self.enqueue_and_claim()
@@ -237,6 +264,90 @@ def make_cog(relay):
     cog.scheduled = []
     cog._schedule_fallback = lambda message, question: cog.scheduled.append((message, question))
     return cog
+
+
+class RelayServiceOpsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.queue = RelayQueue(Path(self.tmp.name) / "relay_queue.json")
+        self.service = RelayService(self.queue, AsyncMock(return_value="555"))
+        self.executed_with = []
+
+        async def executor(item, operations):
+            self.executed_with.append((item, operations))
+            return 2, []
+
+        self.executor = executor
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    async def claim(self):
+        await self.queue.enqueue(make_item())
+        await self.service.fetch_queue(10)
+
+    async def test_ops_executes_and_closes_item(self):
+        await self.claim()
+        status, payload = await self.service.ops(
+            "100", [{"name": "task_my", "args": {}}], self.executor)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["executed"], 2)
+        self.assertEqual(payload["rejected"], [])
+        item = await self.queue.get("100")
+        self.assertEqual(item["state"], "done")
+
+    async def test_ops_unknown_event(self):
+        status, _ = await self.service.ops(
+            "999", [{"name": "task_my", "args": {}}], self.executor)
+        self.assertEqual(status, 404)
+
+    async def test_ops_requires_processing(self):
+        await self.queue.enqueue(make_item())   # pending のまま
+        status, _ = await self.service.ops(
+            "100", [{"name": "task_my", "args": {}}], self.executor)
+        self.assertEqual(status, 409)
+
+    async def test_ops_rejects_empty_and_too_many(self):
+        await self.claim()
+        status, _ = await self.service.ops("100", [], self.executor)
+        self.assertEqual(status, 400)
+        status, _ = await self.service.ops(
+            "100", [{"name": "task_my", "args": {}}] * 7, self.executor)
+        self.assertEqual(status, 400)
+
+    async def test_ops_no_valid_operations_keeps_processing(self):
+        await self.claim()
+
+        async def none_executor(item, operations):
+            return 0, ["bogus"]
+
+        status, payload = await self.service.ops(
+            "100", [{"name": "bogus", "args": {}}], none_executor)
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["rejected"], ["bogus"])
+        item = await self.queue.get("100")
+        self.assertEqual(item["state"], "processing")
+
+    async def test_ops_executor_ops_error(self):
+        await self.claim()
+
+        async def failing(item, operations):
+            raise OpsError(503, {"error": "chat operations are unavailable"})
+
+        status, payload = await self.service.ops(
+            "100", [{"name": "task_my", "args": {}}], failing)
+        self.assertEqual(status, 503)
+        self.assertEqual(payload["error"], "chat operations are unavailable")
+
+    async def test_ops_executor_unexpected_error(self):
+        await self.claim()
+
+        async def broken(item, operations):
+            raise RuntimeError("boom")
+
+        status, _ = await self.service.ops(
+            "100", [{"name": "task_my", "args": {}}], broken)
+        self.assertEqual(status, 502)
 
 
 class RelayRoutingTests(unittest.IsolatedAsyncioTestCase):
