@@ -64,6 +64,10 @@ text, style_id?} を呼ぶ。/tts と同じ検証でジョブをキューへ入�
 
 Discordコマンド:
   /tts text:<文章> style:<番号（任意・既定10=雨晴はう ノーマル）>
+  /kyote create scenario:<大まかなシナリオ> section:<大問（任意）> difficulty:<難易度（任意）>
+                image:<図を使うか（任意）> daily_pool:<毎日配信候補に入れるか（任意・既定True）>
+                シナリオをリレーキューへ入れ、連携先Claudeが共テ仕様の
+                オリジナル問題を作成して投稿する
 """
 from __future__ import annotations
 
@@ -102,6 +106,9 @@ QUIZ_MAX_CHOICES = 6          # リアクションで選べる選択肢の上限
 QUIZ_ROLE_CORRECT = 20        # 対象ロールの正解時
 QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
 QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
+KYOTE_MAX_SCENARIO_CHARS = 1000  # /kyote create のシナリオ上限
+KYOTE_SECTIONS = ("第1問A", "第1問B", "第2問", "第3問", "第4問A", "第4問B", "第5問", "第6問A", "第6問B")
+KYOTE_DIFFICULTIES = ("易", "標準", "難")
 
 STATE_PENDING = "pending"
 STATE_PROCESSING = "processing"
@@ -130,6 +137,29 @@ def key_matches(provided: str | None, expected: str | None) -> bool:
     if not provided or not expected:
         return False
     return hmac.compare_digest(provided, expected)
+
+
+def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str | None,
+                         image: bool, daily_pool: bool, guild_id, channel_id,
+                         author_id, author: str, created_at: str) -> dict:
+    """`/kyote create` の入力を連携先へ渡す形に整える。"""
+    return {
+        "scenario": scenario.strip()[:KYOTE_MAX_SCENARIO_CHARS],
+        "section": section or "auto",
+        "difficulty": difficulty or "標準",
+        "image": bool(image),
+        "daily_pool": bool(daily_pool),
+        "guild_id": str(guild_id or ""),
+        "channel_id": str(channel_id or ""),
+        "author_id": str(author_id),
+        "author": author,
+        "created_at": created_at,
+    }
+
+
+def kyote_create_content(payload: dict) -> str:
+    """リレー項目の content に入れる、連携先が判別できる文字列。"""
+    return "[[KYOTE_CREATE]] " + json.dumps(payload, ensure_ascii=False)
 
 
 class RelayQueue:
@@ -275,6 +305,8 @@ class RelayService:
             "content": item.get("content", ""),
             "created_at": item.get("created_at", ""),
             "context": item.get("context", []),
+            "kind": item.get("kind", "mention"),
+            "payload": item.get("payload", {}),
         } for item in items]
 
     async def reply(self, event_id, text, reaction=None) -> tuple[int, dict]:
@@ -857,6 +889,22 @@ class RelayBridge(commands.Cog):
             "context": context,
         })
 
+    async def enqueue_kyote_create(self, ack_message: discord.Message,
+                                   payload: dict) -> bool:
+        """`/kyote create` の依頼をリレーキューへ保存する。"""
+        return await self.queue.enqueue({
+            "event_id": str(ack_message.id),
+            "kind": "kyote_create",
+            "payload": payload,
+            "guild_id": payload.get("guild_id", ""),
+            "channel_id": payload.get("channel_id", ""),
+            "author_id": payload.get("author_id", ""),
+            "author": payload.get("author", ""),
+            "content": kyote_create_content(payload),
+            "created_at": payload.get("created_at", ""),
+            "context": [],
+        })
+
     async def mark_fallback_done(self, message_id: int):
         """Groqフォールバックが投稿した項目を閉じ、Claude側の遅延返信を防ぐ。"""
         await self.queue.close(str(message_id), STATE_FALLBACK_DONE)
@@ -1053,6 +1101,54 @@ class RelayBridge(commands.Cog):
             except discord.HTTPException:
                 LOGGER.exception("リスニングクイズの結果投稿に失敗しました")
 
+
+    # ---------- 共テオリジナル問題 ----------
+
+    kyote = app_commands.Group(
+        name="kyote", description="共通テスト英語リスニングのオリジナル問題", guild_only=True)
+
+    @kyote.command(
+        name="create",
+        description="大まかなシナリオから共テ仕様のオリジナル問題を作成します")
+    @app_commands.describe(
+        scenario="大まかなシナリオ（1000文字まで）",
+        section="大問（任意）",
+        difficulty="難易度（任意）",
+        image="図やグラフを使う問題にするか（任意）",
+        daily_pool="毎日配信の候補に入れるか（任意・既定は入れる）")
+    @app_commands.choices(
+        section=[app_commands.Choice(name=name, value=name) for name in KYOTE_SECTIONS],
+        difficulty=[app_commands.Choice(name=name, value=name) for name in KYOTE_DIFFICULTIES])
+    async def kyote_create(self, interaction: discord.Interaction,
+                           scenario: app_commands.Range[str, 1, KYOTE_MAX_SCENARIO_CHARS],
+                           section: str | None = None,
+                           difficulty: str | None = None,
+                           image: bool = False,
+                           daily_pool: bool = True):
+        if not self.enabled:
+            await interaction.response.send_message(
+                "連携は現在無効です。", ephemeral=True)
+            return
+        scenario = (scenario or "").strip()
+        if not scenario:
+            await interaction.response.send_message(
+                "シナリオが空です。", ephemeral=True)
+            return
+        await interaction.response.defer()
+        ack = await interaction.followup.send("🎧 共テオリジナル問題を作成しています…")
+        payload = kyote_create_payload(
+            scenario=scenario,
+            section=section,
+            difficulty=difficulty,
+            image=image,
+            daily_pool=daily_pool,
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            author_id=interaction.user.id,
+            author=interaction.user.display_name,
+            created_at=datetime.now(JST).isoformat())
+        if not await self.enqueue_kyote_create(ack, payload):
+            await ack.edit(content="受け付けに失敗しました。少し待ってからもう一度試してください。")
 
     # ---------- 読み上げ（TTS） ----------
 
