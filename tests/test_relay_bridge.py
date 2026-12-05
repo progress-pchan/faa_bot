@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, patch
 
 from cogs import ai_reply as ar
 from cogs.ai_reply import AIReply
-from cogs.relay_bridge import OpsError, RelayBridge, RelayQueue, RelayService, key_matches
+from cogs.relay_bridge import (OpsError, RelayBridge, RelayQueue, RelayService,
+                               key_matches, kyote_create_content,
+                               kyote_create_payload)
 
 
 def make_item(event_id="100", **overrides):
@@ -151,8 +153,33 @@ class RelayServiceTests(unittest.IsolatedAsyncioTestCase):
         item = await self.enqueue_and_claim()
         self.assertEqual(item["event_id"], "100")
         self.assertEqual(item["content"], "天気は？")
+        self.assertEqual(item["kind"], "mention")
+        self.assertEqual(item["payload"], {})
         self.assertNotIn("enqueued_at", item)
         self.assertNotIn("state", item)
+
+    async def test_fetch_queue_returns_kyote_payload(self):
+        payload = kyote_create_payload(
+            scenario="化石を落とす話", section="第3問", difficulty="難",
+            image=True, daily_pool=True, guild_id=1, channel_id=5,
+            author_id=7, author="質問者", created_at="2026-12-05T10:00:00+09:00")
+        await self.queue.enqueue(make_item(
+            "200", kind="kyote_create", payload=payload,
+            content=kyote_create_content(payload)))
+        items = await self.service.fetch_queue(10)
+        self.assertEqual(items[0]["kind"], "kyote_create")
+        self.assertEqual(items[0]["payload"]["scenario"], "化石を落とす話")
+        self.assertTrue(items[0]["content"].startswith("[[KYOTE_CREATE]] "))
+
+    def test_kyote_payload_defaults(self):
+        payload = kyote_create_payload(
+            scenario="  テスト  ", section=None, difficulty=None,
+            image=False, daily_pool=True, guild_id=None, channel_id=5,
+            author_id=7, author="質問者", created_at="2026-12-05T10:00:00+09:00")
+        self.assertEqual(payload["scenario"], "テスト")
+        self.assertEqual(payload["section"], "auto")
+        self.assertEqual(payload["difficulty"], "標準")
+        self.assertEqual(payload["guild_id"], "")
 
     async def test_reply_posts_and_completes(self):
         await self.enqueue_and_claim()
