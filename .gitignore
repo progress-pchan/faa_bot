@@ -15,6 +15,7 @@ bot.db
 *.sqlite
 *.sqlite3
 ai_state.json
+bot_icon_state.json
 deploy_state.json
 manual_dm_state.json
 manual_dm_persons.json
