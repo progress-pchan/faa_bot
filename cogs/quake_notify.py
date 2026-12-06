@@ -18,12 +18,13 @@ import json
 import logging
 import math
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from cogs import quake_map
@@ -307,6 +308,72 @@ def format_eew(item: dict, now: datetime, *, arrived: bool = False,
     return "\n".join(lines)
 
 
+# ---------- デバッグ用サンプル（/quake-test） ----------
+
+def _now_str(now: datetime) -> str:
+    return now.strftime("%Y/%m/%d %H:%M:%S")
+
+
+def debug_quake_item(kind: str, now: datetime) -> dict:
+    """テスト送信用の地震情報サンプル（本物の payload と同じ形、時刻は now）。"""
+    if kind == "nagano":
+        return {
+            "code": 551,
+            "issue": {"type": "ScalePrompt", "time": _now_str(now), "source": "気象庁"},
+            "earthquake": {
+                "time": _now_str(now.replace(second=0)),
+                "hypocenter": {"name": "長野県南部", "depth": 10, "latitude": 35.9,
+                               "longitude": 138.0, "magnitude": 3.7},
+                "maxScale": 30, "domesticTsunami": "None",
+            },
+            "points": [
+                {"pref": "長野県", "addr": "長野県南部", "scale": 30, "isArea": True},
+                {"pref": "長野県", "addr": "長野県中部", "scale": 20, "isArea": True},
+                {"pref": "長野県", "addr": "長野県北部", "scale": 10, "isArea": True},
+            ],
+        }
+    return {
+        "code": 551,
+        "issue": {"type": "ScalePrompt", "time": _now_str(now), "source": "気象庁"},
+        "earthquake": {
+            "time": _now_str(now.replace(second=0)),
+            "hypocenter": {"name": "静岡県中部", "depth": 10, "latitude": 34.9,
+                           "longitude": 138.2, "magnitude": 4.1},
+            "maxScale": 30, "domesticTsunami": "None",
+        },
+        "points": [
+            {"pref": "静岡県", "addr": "静岡県中部", "scale": 30, "isArea": True},
+        ],
+    }
+
+
+def debug_eew_item(now: datetime) -> dict:
+    """テスト送信用の EEW サンプル。到達予想は now の約75秒後（中部）でカウントダウンを見られる。"""
+    fmt = "%Y/%m/%d %H:%M:%S"
+    return {
+        "code": 556,
+        "issue": {"eventId": f"debug-{int(now.timestamp())}", "serial": "1",
+                  "time": _now_str(now)},
+        "earthquake": {
+            "originTime": _now_str(now),
+            "arrivalTime": _now_str(now + timedelta(seconds=5)),
+            "condition": "",
+            "hypocenter": {"name": "長野県南部", "depth": 10, "latitude": 35.9,
+                           "longitude": 138.0, "magnitude": 5.4},
+            "maxScale": 55,
+        },
+        "areas": [
+            {"pref": "長野", "name": "長野県中部", "scaleFrom": 45, "scaleTo": 50,
+             "kindCode": "19",
+             "arrivalTime": (now + timedelta(seconds=75)).strftime(fmt)},
+            {"pref": "長野", "name": "長野県南部", "scaleFrom": 50, "scaleTo": 55,
+             "kindCode": "19",
+             "arrivalTime": (now + timedelta(seconds=67)).strftime(fmt)},
+        ],
+        "cancelled": False,
+    }
+
+
 class QuakeNotify(commands.Cog):
     """P2P地震情報を受けて、地震情報と EEW を決まったチャンネルへ投稿する。"""
 
@@ -461,19 +528,23 @@ class QuakeNotify(commands.Cog):
 
     # ---------- 地震情報（551） ----------
 
-    async def handle_quake(self, item: dict) -> None:
+    async def handle_quake(self, item: dict, *, debug: bool = False,
+                           only_role: str | None = None) -> None:
         issue_type = item.get("issue", {}).get("type")
         if issue_type not in ("ScalePrompt", "ScaleAndDestination", "DetailScale"):
             return
         eq = item.get("earthquake", {})
-        key = f"{eq.get('time')}|{eq.get('hypocenter', {}).get('name', '')}"
+        key = ("debug|" if debug else "") + \
+            f"{eq.get('time')}|{eq.get('hypocenter', {}).get('name', '')}"
         nationwide, nagano = quake_targets(item)
         roles = []
         if nationwide and self.nationwide_id is not None:
             roles.append(("nationwide", self.nationwide_id, format_nationwide, False))
         if nagano and self.nagano_id is not None:
-            everyone = nagano_max_scale(item) >= EVERYONE_SCALE
+            everyone = not debug and nagano_max_scale(item) >= EVERYONE_SCALE
             roles.append(("nagano", self.nagano_id, format_nagano, everyone))
+        if only_role is not None:
+            roles = [r for r in roles if r[0] == only_role]
         for role, channel_id, formatter, everyone in roles:
             posted = self._quake_posts.setdefault(key, {}).setdefault(role, {})
             if issue_type == "DetailScale":
@@ -485,6 +556,8 @@ class QuakeNotify(commands.Cog):
             guild_id = getattr(getattr(channel, "guild", None), "id", 0)
             badge = lambda code, gid=guild_id: self._badge(gid, code)  # noqa: E731
             content = formatter(item, badge)
+            if debug:
+                content = "【テスト送信】\n" + content
             file = None
             if "first" not in posted:
                 if everyone:
@@ -510,7 +583,7 @@ class QuakeNotify(commands.Cog):
 
     # ---------- 緊急地震速報（556） ----------
 
-    async def handle_eew(self, item: dict) -> None:
+    async def handle_eew(self, item: dict, *, debug: bool = False) -> None:
         if self.nagano_id is None:
             return
         issue = item.get("issue", {})
@@ -541,11 +614,14 @@ class QuakeNotify(commands.Cog):
                 state["item"] = item
             return
         channel = await self._get_channel(self.nagano_id)
-        everyone = any(int(a.get("scaleFrom", 0)) >= EVERYONE_SCALE for a in targeted)
+        everyone = not debug and \
+            any(int(a.get("scaleFrom", 0)) >= EVERYONE_SCALE for a in targeted)
         now = datetime.now(JST)
         primary = primary_area(targeted)
         arrived = now >= parse_p2p_time(primary["arrivalTime"])
         content = format_eew(item, now, arrived=arrived, everyone=everyone)
+        if debug:
+            content = "【テスト送信】\n" + content
         hypo = self._hypocenter_tuple(item)
         circles = quake_map.circles_for_eew(item.get("areas", []))
         file = await self._render_map_file(hypo, circles, "eew_map.png")
@@ -562,6 +638,7 @@ class QuakeNotify(commands.Cog):
             "item": item,
             "message": message,
             "everyone": everyone,
+            "debug": debug,
             "last_text": content,
             "task": None,
         }
@@ -585,6 +662,8 @@ class QuakeNotify(commands.Cog):
                 arrived = now >= arrival
                 text = format_eew(item, now, arrived=arrived,
                                   everyone=state["everyone"])
+                if state.get("debug"):
+                    text = "【テスト送信】\n" + text
                 if text != state["last_text"]:
                     try:
                         await state["message"].edit(content=text)
@@ -614,6 +693,43 @@ class QuakeNotify(commands.Cog):
             await state["message"].edit(content=final_text)
         except discord.HTTPException:
             LOGGER.warning("EEW の最終編集に失敗しました")
+
+    # ---------- デバッグ用テスト送信 ----------
+
+    @app_commands.command(
+        name="quake-test",
+        description="地震通知のテスト送信（管理者のみ・テストでは @everyone は付きません）")
+    @app_commands.guild_only()
+    @app_commands.describe(kind="送るテストの種類")
+    @app_commands.choices(kind=[
+        app_commands.Choice(name="地震情報（全国チャンネル）", value="nationwide"),
+        app_commands.Choice(name="地震情報（長野チャンネル）", value="nagano"),
+        app_commands.Choice(name="緊急地震速報（長野・カウントダウン付き）", value="eew"),
+    ])
+    async def quake_test(self, interaction: discord.Interaction, kind: str):
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "⚠️ テスト送信はサーバー管理者のみ実行できます。", ephemeral=True)
+            return
+        channel_id = self.nagano_id if kind in ("nagano", "eew") else self.nationwide_id
+        if channel_id is None:
+            await interaction.response.send_message(
+                "⚠️ 投稿先チャンネルが未設定のため、テスト送信できません。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        now = datetime.now(JST)
+        try:
+            if kind == "eew":
+                await self.handle_eew(debug_eew_item(now), debug=True)
+            else:
+                await self.handle_quake(debug_quake_item(kind, now),
+                                        debug=True, only_role=kind)
+        except Exception:
+            LOGGER.exception("地震通知のテスト送信に失敗しました")
+            await interaction.followup.send("⚠️ テスト送信に失敗しました。", ephemeral=True)
+            return
+        where = "長野チャンネル" if kind in ("nagano", "eew") else "全国チャンネル"
+        await interaction.followup.send(f"✅ {where}へテスト送信しました。", ephemeral=True)
 
 
 async def setup(bot: commands.Bot):
