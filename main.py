@@ -17,7 +17,7 @@ EXTENSIONS = ["cogs.general", "cogs.tasks", "cogs.countdown", "cogs.affinity", "
 
 logging.basicConfig(level=logging.INFO)
 
-BOT_ICON_PATH = BASE_DIR / "assets" / "bot_icon.png"
+BOT_ICON_PATH = BASE_DIR / "assets" / "bot_icon.gif"
 BOT_ICON_STATE_PATH = BASE_DIR / "bot_icon_state.json"
 
 
