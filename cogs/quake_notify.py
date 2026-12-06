@@ -4,11 +4,10 @@
 気象庁が発表し P2P地震情報が中継した値をそのまま使う「伝達」に限定し、
 Bot は対象地域の選択・転記・残り秒数の差分表示だけを行う。
 
-投稿先（.env）:
+投稿先（既定値はコード内。.env で上書き可）:
   QUAKE_CHANNEL_NATIONWIDE_ID  全国の地震情報（最大震度2以上）
   QUAKE_CHANNEL_NAGANO_ID      長野県の地震情報（県内震度1以上）と EEW
   QUAKE_COUNTDOWN_INTERVAL     EEW カウントダウンの編集間隔秒（既定2）
-未設定のチャンネルには投稿しない。両方未設定なら機能は無効。
 """
 from __future__ import annotations
 
@@ -34,6 +33,10 @@ JST = ZoneInfo("Asia/Tokyo")
 WS_URL = "wss://api.p2pquake.net/v2/ws"
 
 EMOJI_DIR = Path(__file__).parent.parent / "assets" / "emoji"
+
+# 投稿先チャンネルの既定値（countdown と同じ流儀でコードに持つ。.env で上書き可）
+DEFAULT_NATIONWIDE_CHANNEL_ID = 1579056501623103529
+DEFAULT_NAGANO_CHANNEL_ID = 1579056525043966003
 
 SCALE_LABELS = {10: "1", 20: "2", 30: "3", 40: "4", 45: "5弱", 50: "5強",
                 55: "6弱", 60: "6強", 70: "7"}
@@ -380,8 +383,10 @@ class QuakeNotify(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         config = getattr(bot, "config", {}) or {}
-        self.nationwide_id = self._config_int(config, "QUAKE_CHANNEL_NATIONWIDE_ID")
-        self.nagano_id = self._config_int(config, "QUAKE_CHANNEL_NAGANO_ID")
+        self.nationwide_id = self._config_int(config, "QUAKE_CHANNEL_NATIONWIDE_ID") \
+            or DEFAULT_NATIONWIDE_CHANNEL_ID
+        self.nagano_id = self._config_int(config, "QUAKE_CHANNEL_NAGANO_ID") \
+            or DEFAULT_NAGANO_CHANNEL_ID
         try:
             self.countdown_interval = float(config.get("QUAKE_COUNTDOWN_INTERVAL", 2))
         except (TypeError, ValueError):
