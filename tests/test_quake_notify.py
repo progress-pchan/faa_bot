@@ -4,7 +4,8 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from cogs import quake_map
-from cogs.quake_notify import (QuakeNotify, format_eew, format_nagano,
+from cogs.quake_notify import (QuakeNotify, debug_eew_item, debug_quake_item,
+                               format_eew, format_nagano,
                                format_nationwide, format_scale_range,
                                municipality_name, nagano_max_scale,
                                parse_p2p_time, primary_area, quake_targets,
@@ -327,6 +328,59 @@ class EewFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(cog._eew_states), 0)
         self.assertIn("到達予想時刻", channels[200].sent[0].content)
         self.assertIn("過ぎました", channels[200].sent[0].content)
+
+
+class DebugItemTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 6, 18, 0, 0, tzinfo=JST)
+
+    def test_debug_quake_items(self):
+        self.assertEqual(quake_targets(debug_quake_item("nationwide", self.NOW)),
+                         (True, False))
+        nationwide, nagano = quake_targets(debug_quake_item("nagano", self.NOW))
+        self.assertTrue(nagano)
+
+    def test_debug_eew_item(self):
+        item = debug_eew_item(self.NOW)
+        targeted = targeted_nagano_areas(item)
+        self.assertEqual(len(targeted), 2)
+        arrival = parse_p2p_time(primary_area(targeted)["arrivalTime"])
+        self.assertEqual((arrival - self.NOW).total_seconds(), 75)
+        self.assertTrue(item["issue"]["eventId"].startswith("debug-"))
+
+
+class DebugFlowTests(unittest.IsolatedAsyncioTestCase):
+    def make_cog(self):
+        channels = {100: FakeChannel(100), 200: FakeChannel(200)}
+        cog = QuakeNotify(FakeBot(channels))
+        return cog, channels
+
+    async def test_debug_nagano_only_and_prefix(self):
+        cog, channels = self.make_cog()
+        now = datetime.now(JST)
+        await cog.handle_quake(debug_quake_item("nagano", now),
+                               debug=True, only_role="nagano")
+        self.assertEqual(len(channels[100].sent), 0)
+        self.assertEqual(len(channels[200].sent), 1)
+        self.assertTrue(channels[200].sent[0].content.startswith("【テスト送信】"))
+
+    async def test_debug_suppresses_everyone_and_dedup_isolated(self):
+        cog, channels = self.make_cog()
+        big = quake_item(max_scale=45, points=[nagano_point("松本市丸の内", 45)])
+        await cog.handle_quake(big, debug=True)
+        self.assertFalse(channels[200].sent[0].content.startswith("@everyone"))
+        await cog.handle_quake(big)  # 本番の重複排除には影響しない
+        self.assertEqual(len(channels[200].sent), 2)
+        self.assertTrue(channels[200].sent[1].content.startswith("@everyone"))
+
+    async def test_debug_eew(self):
+        cog, channels = self.make_cog()
+        await cog.handle_eew(debug_eew_item(datetime.now(JST)), debug=True)
+        self.assertEqual(len(channels[200].sent), 1)
+        self.assertTrue(channels[200].sent[0].content.startswith("【テスト送信】"))
+        self.assertFalse(channels[200].sent[0].content.startswith("@everyone"))
+        state = next(iter(cog._eew_states.values()))
+        self.assertTrue(state["debug"])
+        state["task"].cancel()
 
 
 class QuakeMapTests(unittest.TestCase):
