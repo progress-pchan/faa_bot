@@ -29,7 +29,7 @@ def _read_icon_state(path=BOT_ICON_STATE_PATH):
 
 
 async def ensure_bot_icon(bot, icon_path=BOT_ICON_PATH, state_path=BOT_ICON_STATE_PATH):
-    """repo 内の assets/bot_icon.png を Bot のアイコンに反映する。
+    """repo 内の assets/bot_icon.gif を Bot のアイコンに反映する。
 
     適用済みハッシュを bot_icon_state.json に記録し、アイコンが変わった
     ときだけ1回差し替える（Discord のアイコン変更はレート制限が厳しいため）。
