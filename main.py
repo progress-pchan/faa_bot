@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -14,6 +16,44 @@ REPLY_EXTENSION = "cogs.manual_reply" if REPLY_MODE == "manual" else "cogs.ai_re
 EXTENSIONS = ["cogs.general", "cogs.tasks", "cogs.countdown", "cogs.affinity", "cogs.typst_render", "cogs.m45", "cogs.operations", REPLY_EXTENSION, "cogs.special_days", "cogs.deploy", "cogs.chat_ops", "cogs.manual_dm", "cogs.backup", "cogs.status_notify", "cogs.emoji_react", "cogs.reaction_rank", "cogs.tokuhen", "cogs.relay_bridge", "cogs.quake_notify"]
 
 logging.basicConfig(level=logging.INFO)
+
+BOT_ICON_PATH = BASE_DIR / "assets" / "bot_icon.png"
+BOT_ICON_STATE_PATH = BASE_DIR / "bot_icon_state.json"
+
+
+def _read_icon_state(path=BOT_ICON_STATE_PATH):
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("sha256", "")
+    except (OSError, ValueError):
+        return ""
+
+
+async def ensure_bot_icon(bot, icon_path=BOT_ICON_PATH, state_path=BOT_ICON_STATE_PATH):
+    """repo 内の assets/bot_icon.png を Bot のアイコンに反映する。
+
+    適用済みハッシュを bot_icon_state.json に記録し、アイコンが変わった
+    ときだけ1回差し替える（Discord のアイコン変更はレート制限が厳しいため）。
+    失敗しても Bot の起動は止めない。
+    """
+    try:
+        data = icon_path.read_bytes()
+    except OSError:
+        return False
+    digest = hashlib.sha256(data).hexdigest()
+    if _read_icon_state(state_path) == digest:
+        return False
+    try:
+        await bot.user.edit(avatar=data)
+    except discord.HTTPException:
+        logging.warning("Botアイコンの更新に失敗しました（レート制限の可能性があります）",
+                        exc_info=True)
+        return False
+    try:
+        state_path.write_text(json.dumps({"sha256": digest}), encoding="utf-8")
+    except OSError:
+        logging.warning("Botアイコンの適用状態の保存に失敗しました", exc_info=True)
+    logging.info("Botアイコンを更新しました")
+    return True
 
 
 # Botのトークンを.envファイルから取得
@@ -74,6 +114,10 @@ class AcademicBot(commands.Bot):
 
     async def on_ready(self):
         logging.info("Logged in as %s (%s)", self.user.name, self.user.id)
+        try:
+            await ensure_bot_icon(self)
+        except Exception:
+            logging.exception("Botアイコンの確認に失敗しました")
 
 
 def main():
