@@ -4,7 +4,9 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from cogs import quake_map
-from cogs.quake_notify import (QuakeNotify, debug_eew_item, debug_quake_item,
+from cogs.quake_notify import (DEFAULT_NAGANO_CHANNEL_ID,
+                               DEFAULT_NATIONWIDE_CHANNEL_ID, QuakeNotify,
+                               debug_eew_item, debug_quake_item,
                                format_eew, format_nagano,
                                format_nationwide, format_scale_range,
                                municipality_name, nagano_max_scale,
@@ -381,6 +383,24 @@ class DebugFlowTests(unittest.IsolatedAsyncioTestCase):
         state = next(iter(cog._eew_states.values()))
         self.assertTrue(state["debug"])
         state["task"].cancel()
+
+
+class ConfigTests(unittest.TestCase):
+    def test_default_channel_ids_when_env_missing(self):
+        bot = SimpleNamespace(config={})
+        cog = QuakeNotify(bot)
+        self.assertEqual(cog.nationwide_id, DEFAULT_NATIONWIDE_CHANNEL_ID)
+        self.assertEqual(cog.nagano_id, DEFAULT_NAGANO_CHANNEL_ID)
+        self.assertEqual(cog.nationwide_id, 1579056501623103529)
+        self.assertEqual(cog.nagano_id, 1579056525043966003)
+        self.assertTrue(cog.enabled)
+
+    def test_env_overrides_defaults(self):
+        bot = SimpleNamespace(config={"QUAKE_CHANNEL_NATIONWIDE_ID": "100",
+                                      "QUAKE_CHANNEL_NAGANO_ID": "200"})
+        cog = QuakeNotify(bot)
+        self.assertEqual(cog.nationwide_id, 100)
+        self.assertEqual(cog.nagano_id, 200)
 
 
 class QuakeMapTests(unittest.TestCase):
