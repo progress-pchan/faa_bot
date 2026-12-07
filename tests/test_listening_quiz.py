@@ -1,8 +1,11 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from cogs.relay_bridge import ListeningQuizStore, quiz_choice_from_emoji, quiz_delta
+from cogs.relay_bridge import (
+    ListeningQuizStore, RelayBridge, quiz_choice_from_emoji, quiz_delta)
 
 
 def quiz_body(**overrides):
@@ -56,6 +59,69 @@ class ListeningQuizTests(unittest.TestCase):
         self.assertEqual(quiz_delta(True, False, quiz), -20)
         self.assertEqual(quiz_delta(False, True, quiz), 10)
         self.assertEqual(quiz_delta(False, False, quiz), 10)
+
+
+class FakeQuizMessage:
+    """reply / remove_reaction の呼び出しを記録する。"""
+
+    def __init__(self):
+        self.replies = []
+        self.removed = []
+
+    async def reply(self, **kwargs):
+        self.replies.append(kwargs)
+
+    async def remove_reaction(self, emoji, member):
+        self.removed.append((emoji, member.id))
+
+
+class QuizReactionRemoveTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = TemporaryDirectory()
+        quiz_path = Path(self.tmp.name) / "relay_quiz.json"
+        self.member = SimpleNamespace(
+            id=40, bot=False,
+            roles=[SimpleNamespace(id=1510507219278631104)])
+        self.message = FakeQuizMessage()
+        self.channel = SimpleNamespace(
+            fetch_message=AsyncMock(return_value=self.message))
+        self.affinity = SimpleNamespace(_add=lambda *args, **kwargs: 20)
+        self.bot = SimpleNamespace(
+            config={"RELAY_QUIZ_PATH": str(quiz_path)},
+            user=SimpleNamespace(id=999),
+            get_guild=lambda guild_id: SimpleNamespace(
+                get_member=lambda user_id: self.member),
+            get_cog=lambda name: self.affinity if name == "Affinity" else None,
+            get_channel=lambda channel_id: self.channel,
+            fetch_channel=AsyncMock(return_value=self.channel),
+        )
+        self.cog = RelayBridge(self.bot)
+        self.cog.enabled = True
+        status, _ = self.cog.quiz_store.register(quiz_body(
+            expires_at="2026-12-31T12:00:00+09:00"))
+        self.assertEqual(status, 200)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _payload(self):
+        return SimpleNamespace(
+            message_id=30, channel_id=20, guild_id=10, user_id=40,
+            emoji="3️⃣", member=self.member)
+
+    async def test_reaction_removed_after_answer(self):
+        await self.cog.on_raw_reaction_add(self._payload())
+        self.assertTrue(self.cog.quiz_store.has_answered("30", "40"))
+        self.assertEqual(len(self.message.replies), 1)
+        self.assertEqual(self.message.removed, [("3️⃣", 40)])
+
+    async def test_reaction_removed_for_repeat_answer(self):
+        await self.cog.on_raw_reaction_add(self._payload())
+        self.message.removed.clear()
+        self.message.replies.clear()
+        await self.cog.on_raw_reaction_add(self._payload())
+        self.assertEqual(self.message.removed, [("3️⃣", 40)])
+        self.assertEqual(self.message.replies, [])
 
 
 if __name__ == "__main__":

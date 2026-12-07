@@ -1054,6 +1054,19 @@ class RelayBridge(commands.Cog):
         status, payload = self.quiz_store.register(body)
         return web.json_response(payload, status=status)
 
+    async def _remove_quiz_reaction(
+            self, payload: discord.RawReactionActionEvent) -> None:
+        """回答者のリアクションを消す。失敗しても判定には影響させない。"""
+        try:
+            channel = self.bot.get_channel(payload.channel_id)
+            if channel is None:
+                channel = await self.bot.fetch_channel(payload.channel_id)
+            message = await channel.fetch_message(payload.message_id)
+            await message.remove_reaction(
+                payload.emoji, discord.Object(id=payload.user_id))
+        except discord.HTTPException:
+            LOGGER.exception("リスニングクイズのリアクション削除に失敗しました")
+
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
         if not self.enabled or payload.guild_id is None:
@@ -1072,6 +1085,7 @@ class RelayBridge(commands.Cog):
             return
         async with self._quiz_lock:
             if self.quiz_store.has_answered(str(payload.message_id), str(payload.user_id)):
+                await self._remove_quiz_reaction(payload)
                 return
             guild = self.bot.get_guild(payload.guild_id)
             if guild is None:
@@ -1124,6 +1138,7 @@ class RelayBridge(commands.Cog):
                         everyone=False, users=True, roles=False, replied_user=False))
             except discord.HTTPException:
                 LOGGER.exception("リスニングクイズの結果投稿に失敗しました")
+            await self._remove_quiz_reaction(payload)
 
 
     # ---------- 共テオリジナル問題 ----------
