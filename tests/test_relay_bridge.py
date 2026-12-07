@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import unittest
@@ -10,7 +11,9 @@ from cogs import ai_reply as ar
 from cogs.ai_reply import AIReply
 from cogs.relay_bridge import (OpsError, RelayBridge, RelayQueue, RelayService,
                                key_matches, kyote_attachment_payload,
-                               kyote_create_content, kyote_create_payload)
+                               kyote_create_content, kyote_create_payload,
+                               kyote_decision_content, kyote_decision_payload,
+                               parse_kyote_button_custom_id)
 
 
 def make_item(event_id="100", **overrides):
@@ -451,6 +454,149 @@ class RelayBridgeSettingsTests(unittest.TestCase):
                     config={"RELAY_QUEUE_PATH": queue_path}))
                 self.assertEqual(cog.key, "")
                 self.assertEqual(cog.port, 8080)
+
+
+class KyoteButtonTests(unittest.TestCase):
+    AUTHOR = "1365224970439098398"
+    CHANNEL = "1530498317220577390"
+
+    def test_parse_valid_all_decisions(self):
+        for decision in ("pool", "send", "cancel"):
+            parsed = parse_kyote_button_custom_id(
+                f"kyote:{decision}:C0007:{self.AUTHOR}:{self.CHANNEL}")
+            self.assertEqual(parsed, {
+                "decision": decision,
+                "unit_id": "C0007",
+                "author_id": self.AUTHOR,
+                "channel_id": self.CHANNEL,
+            })
+
+    def test_parse_malformed(self):
+        bad = [
+            "other:pool:C0007:1:2",       # bad prefix
+            "kyote:pool:C0007:1",         # too few parts
+            "kyote:pool:C0007:1:2:3",     # too many parts
+            "kyote:later:C0007:1:2",      # bad decision
+            "kyote:pool:C0007:abc:2",     # non-digit author
+            "kyote:pool:C0007:1:xyz",     # non-digit channel
+            "kyote:pool:Q7:1:2",          # bad unit id
+            "kyote:pool:C7x:1:2",         # bad unit id
+            "kyote:pool::1:2",            # empty unit id
+            "",
+            None,
+            123,
+        ]
+        for custom_id in bad:
+            with self.subTest(custom_id=custom_id):
+                self.assertIsNone(parse_kyote_button_custom_id(custom_id))
+
+    def test_decision_payload_and_content(self):
+        payload = kyote_decision_payload(
+            unit_id="C0007", decision="pool", author_id=self.AUTHOR,
+            channel_id=self.CHANNEL, author="直人")
+        self.assertEqual(payload, {
+            "unit_id": "C0007",
+            "decision": "pool",
+            "author_id": self.AUTHOR,
+            "channel_id": self.CHANNEL,
+            "author": "直人",
+        })
+        content = kyote_decision_content(payload)
+        self.assertTrue(content.startswith("[[KYOTE_DECISION]] "))
+        self.assertEqual(
+            json.loads(content[len("[[KYOTE_DECISION]] "):]), payload)
+
+
+def make_kyote_interaction(custom_id, user_id, interaction_id=777):
+    return SimpleNamespace(
+        id=interaction_id,
+        guild_id=1,
+        user=SimpleNamespace(id=int(user_id), display_name="直人"),
+        data={"custom_id": custom_id},
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+
+
+class KyoteButtonListenerTests(unittest.IsolatedAsyncioTestCase):
+    AUTHOR = "1365224970439098398"
+    CHANNEL = "1530498317220577390"
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.cog = RelayBridge(SimpleNamespace(config={
+            "RELAY_KEY": "secret",
+            "RELAY_QUEUE_PATH": str(Path(self.tmp.name) / "q.json"),
+        }))
+        self.cog.enabled = True
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    async def test_author_gets_ack_and_one_queue_item(self):
+        acks = {
+            "pool": "受け付けました。毎日配信に追加します。",
+            "send": "受け付けました。今チャンネルへ送ります。",
+            "cancel": "受け付けました。キャンセルします。",
+        }
+        for i, (decision, ack) in enumerate(acks.items()):
+            interaction = make_kyote_interaction(
+                f"kyote:{decision}:C0007:{self.AUTHOR}:{self.CHANNEL}",
+                self.AUTHOR, interaction_id=700 + i)
+            await self.cog.on_interaction(interaction)
+            interaction.response.send_message.assert_awaited_once_with(
+                ack, ephemeral=True)
+            item = await self.cog.queue.get(str(700 + i))
+            self.assertEqual(item["kind"], "kyote_decision")
+            self.assertEqual(item["payload"], {
+                "unit_id": "C0007",
+                "decision": decision,
+                "author_id": self.AUTHOR,
+                "channel_id": self.CHANNEL,
+                "author": "直人",
+            })
+            self.assertEqual(item["channel_id"], self.CHANNEL)
+            self.assertTrue(item["content"].startswith("[[KYOTE_DECISION]] "))
+
+    async def test_non_author_gets_denial_and_nothing_enqueued(self):
+        interaction = make_kyote_interaction(
+            f"kyote:pool:C0007:{self.AUTHOR}:{self.CHANNEL}", "12345")
+        await self.cog.on_interaction(interaction)
+        interaction.response.send_message.assert_awaited_once_with(
+            "作成者だけが操作できます。", ephemeral=True)
+        self.assertFalse(self.cog.queue.has_pending())
+
+    async def test_malformed_custom_id_gets_error_and_nothing_enqueued(self):
+        interaction = make_kyote_interaction(
+            "kyote:later:C0007:1:2", self.AUTHOR)
+        await self.cog.on_interaction(interaction)
+        interaction.response.send_message.assert_awaited_once_with(
+            "このボタンは使えません。", ephemeral=True)
+        self.assertFalse(self.cog.queue.has_pending())
+
+    async def test_non_kyote_interaction_is_ignored(self):
+        interaction = make_kyote_interaction("other:pool:C0007:1:2", self.AUTHOR)
+        await self.cog.on_interaction(interaction)
+        interaction.response.send_message.assert_not_awaited()
+        self.assertFalse(self.cog.queue.has_pending())
+
+    async def test_disabled_cog_ignores_interaction(self):
+        self.cog.enabled = False
+        interaction = make_kyote_interaction(
+            f"kyote:pool:C0007:{self.AUTHOR}:{self.CHANNEL}", self.AUTHOR)
+        await self.cog.on_interaction(interaction)
+        interaction.response.send_message.assert_not_awaited()
+        self.assertFalse(self.cog.queue.has_pending())
+
+    async def test_enqueue_failure_gets_failure_message(self):
+        custom_id = f"kyote:pool:C0007:{self.AUTHOR}:{self.CHANNEL}"
+        first = make_kyote_interaction(custom_id, self.AUTHOR)
+        await self.cog.on_interaction(first)
+        self.assertTrue(self.cog.queue.has_pending())
+        # 同じ interaction.id では重複排除で enqueue が False になる
+        second = make_kyote_interaction(custom_id, self.AUTHOR)
+        await self.cog.on_interaction(second)
+        second.response.send_message.assert_awaited_once_with(
+            "受け付けに失敗しました。もう一度お試しください。", ephemeral=True)
 
 
 if __name__ == "__main__":

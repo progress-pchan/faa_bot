@@ -69,7 +69,9 @@ Discordコマンド:
                 audio1:<音源1（任意）> audio2:<音源2（任意）> audio3:<音源3（任意）>
                 シナリオ内の <BGM:1> / <Music:1> などで音源を参照できる
                 シナリオをリレーキューへ入れ、連携先Claudeが共テ仕様の
-                オリジナル問題を作成して投稿する
+                オリジナル問題を作成して作成者へDMで送る。DMには
+                毎日配信に追加 / 今送る / キャンセルの3つのボタンが付き、
+                作成者の選択はリレーキュー（kyote_decision）へ入る
 """
 from __future__ import annotations
 
@@ -184,6 +186,52 @@ def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str 
 def kyote_create_content(payload: dict) -> str:
     """リレー項目の content に入れる、連携先が判別できる文字列。"""
     return "[[KYOTE_CREATE]] " + json.dumps(payload, ensure_ascii=False)
+
+
+# ---- /kyote create のDM確認ボタン ----
+# custom_id 形式: kyote:<decision>:<unit_id>:<author_id>:<channel_id>
+# decision は pool（毎日配信に追加）/ send（今チャンネルへ送る）/ cancel。
+# 作成した問題は連携先が作成者へDMで送り、この3つのボタンを付ける。
+KYOTE_DECISIONS = ("pool", "send", "cancel")
+_KYOTE_BUTTON_ID_RE = re.compile(r"^kyote:(pool|send|cancel):(C\d+):(\d+):(\d+)$")
+KYOTE_DECISION_ACKS = {
+    "pool": "受け付けました。毎日配信に追加します。",
+    "send": "受け付けました。今チャンネルへ送ります。",
+    "cancel": "受け付けました。キャンセルします。",
+}
+
+
+def parse_kyote_button_custom_id(custom_id) -> dict | None:
+    """DM確認ボタンの custom_id を分解する。不正なら None。"""
+    if not isinstance(custom_id, str):
+        return None
+    match = _KYOTE_BUTTON_ID_RE.match(custom_id)
+    if match is None:
+        return None
+    decision, unit_id, author_id, channel_id = match.groups()
+    return {
+        "decision": decision,
+        "unit_id": unit_id,
+        "author_id": author_id,
+        "channel_id": channel_id,
+    }
+
+
+def kyote_decision_payload(*, unit_id: str, decision: str, author_id,
+                           channel_id, author: str) -> dict:
+    """ボタン操作を連携先へ渡す形に整える。"""
+    return {
+        "unit_id": str(unit_id),
+        "decision": str(decision),
+        "author_id": str(author_id),
+        "channel_id": str(channel_id),
+        "author": author,
+    }
+
+
+def kyote_decision_content(payload: dict) -> str:
+    """リレー項目の content に入れる、連携先が判別できる文字列。"""
+    return "[[KYOTE_DECISION]] " + json.dumps(payload, ensure_ascii=False)
 
 
 class RelayQueue:
@@ -929,6 +977,22 @@ class RelayBridge(commands.Cog):
             "context": [],
         })
 
+    async def enqueue_kyote_decision(self, interaction: discord.Interaction,
+                                     payload: dict) -> bool:
+        """DM確認ボタンの操作をリレーキューへ保存する。"""
+        return await self.queue.enqueue({
+            "event_id": str(interaction.id),
+            "kind": "kyote_decision",
+            "payload": payload,
+            "guild_id": str(interaction.guild_id or ""),
+            "channel_id": payload.get("channel_id", ""),
+            "author_id": payload.get("author_id", ""),
+            "author": payload.get("author", ""),
+            "content": kyote_decision_content(payload),
+            "created_at": datetime.now(JST).isoformat(),
+            "context": [],
+        })
+
     async def mark_fallback_done(self, message_id: int):
         """Groqフォールバックが投稿した項目を閉じ、Claude側の遅延返信を防ぐ。"""
         await self.queue.close(str(message_id), STATE_FALLBACK_DONE)
@@ -1066,6 +1130,47 @@ class RelayBridge(commands.Cog):
                 payload.emoji, discord.Object(id=payload.user_id))
         except discord.HTTPException:
             LOGGER.exception("リスニングクイズのリアクション削除に失敗しました")
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        """`/kyote create` のDM確認ボタン（kyote:...）だけを受け付ける。
+
+        作成者本人だけが操作でき、操作はリレーキュー（kind="kyote_decision"）
+        へ入れて連携先が処理する。ボタンへの返信は ephemeral で、問題文や
+        内部情報は含めない。
+        """
+        if not self.enabled:
+            return
+        data = getattr(interaction, "data", None)
+        custom_id = data.get("custom_id") if isinstance(data, dict) else None
+        if not custom_id or not str(custom_id).startswith("kyote:"):
+            return
+        parsed = parse_kyote_button_custom_id(custom_id)
+        if parsed is None:
+            await interaction.response.send_message(
+                "このボタンは使えません。", ephemeral=True)
+            return
+        if str(interaction.user.id) != parsed["author_id"]:
+            await interaction.response.send_message(
+                "作成者だけが操作できます。", ephemeral=True)
+            return
+        payload = kyote_decision_payload(
+            unit_id=parsed["unit_id"],
+            decision=parsed["decision"],
+            author_id=parsed["author_id"],
+            channel_id=parsed["channel_id"],
+            author=interaction.user.display_name)
+        try:
+            accepted = await self.enqueue_kyote_decision(interaction, payload)
+        except Exception:
+            LOGGER.exception("kyoteボタンの受け付けに失敗しました")
+            accepted = False
+        if not accepted:
+            await interaction.response.send_message(
+                "受け付けに失敗しました。もう一度お試しください。", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            KYOTE_DECISION_ACKS[parsed["decision"]], ephemeral=True)
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
