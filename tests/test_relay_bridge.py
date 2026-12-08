@@ -198,6 +198,22 @@ class RelayServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["section"], "auto")
         self.assertEqual(payload["difficulty"], "標準")
         self.assertEqual(payload["guild_id"], "")
+        self.assertNotIn("wpm", payload)
+
+    def test_kyote_payload_wpm(self):
+        payload = kyote_create_payload(
+            scenario="テスト", section=None, difficulty=None,
+            image=False, daily_pool=True, guild_id=None, channel_id=5,
+            author_id=7, author="質問者", created_at="2026-12-08T15:00:00+09:00",
+            wpm=180)
+        self.assertEqual(payload["wpm"], 180)
+        for bad in (79, 301, "180", 180.5, True):
+            with self.assertRaises(ValueError):
+                kyote_create_payload(
+                    scenario="テスト", section=None, difficulty=None,
+                    image=False, daily_pool=True, guild_id=None, channel_id=5,
+                    author_id=7, author="質問者",
+                    created_at="2026-12-08T15:00:00+09:00", wpm=bad)
 
     async def test_reply_posts_and_completes(self):
         await self.enqueue_and_claim()

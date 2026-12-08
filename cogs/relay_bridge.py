@@ -66,6 +66,7 @@ Discordコマンド:
   /tts text:<文章> style:<番号（任意・既定10=雨晴はう ノーマル）>
   /kyote create scenario:<大まかなシナリオ> section:<大問（任意）> difficulty:<難易度（任意）>
                 image:<図を使うか（任意）> daily_pool:<毎日配信候補に入れるか（任意・既定True）>
+                wpm:<読み上げ速度（任意・80〜300、既定は標準150）>
                 audio1:<音源1（任意）> audio2:<音源2（任意）> audio3:<音源3（任意）>
                 シナリオ内の <BGM:1> / <Music:1> などで音源を参照できる
                 シナリオをリレーキューへ入れ、連携先Claudeが共テ仕様の
@@ -111,6 +112,9 @@ QUIZ_ROLE_CORRECT = 20        # 対象ロールの正解時
 QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
 QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
 KYOTE_MAX_SCENARIO_CHARS = 1000  # /kyote create のシナリオ上限
+KYOTE_DEFAULT_WPM = 150       # 読み上げ速度の標準（wpm）。生成側の既定と揃える
+KYOTE_WPM_MIN = 80            # /kyote create wpm の下限
+KYOTE_WPM_MAX = 300           # /kyote create wpm の上限
 KYOTE_SECTIONS = ("第1問A", "第1問B", "第2問", "第3問", "第4問A", "第4問B", "第5問", "第6問A", "第6問B")
 KYOTE_DIFFICULTIES = ("易", "標準", "難")
 KYOTE_AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a"}
@@ -166,9 +170,17 @@ def kyote_attachment_payload(index: int, *, filename: str, url: str, size: int,
 def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str | None,
                          image: bool, daily_pool: bool, guild_id, channel_id,
                          author_id, author: str, created_at: str,
-                         attachments: list[dict] | None = None) -> dict:
-    """`/kyote create` の入力を連携先へ渡す形に整える。"""
-    return {
+                         attachments: list[dict] | None = None,
+                         wpm: int | None = None) -> dict:
+    """`/kyote create` の入力を連携先へ渡す形に整える。
+
+    wpm は読み上げ速度（words per minute）の任意指定。未指定なら
+    payload に含めず、生成側の標準（KYOTE_DEFAULT_WPM）で読む。
+    """
+    if wpm is not None and (isinstance(wpm, bool) or not isinstance(wpm, int)
+                            or not KYOTE_WPM_MIN <= wpm <= KYOTE_WPM_MAX):
+        raise ValueError("wpm out of range")
+    payload = {
         "scenario": scenario.strip()[:KYOTE_MAX_SCENARIO_CHARS],
         "section": section or "auto",
         "difficulty": difficulty or "標準",
@@ -181,6 +193,9 @@ def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str 
         "created_at": created_at,
         "attachments": list(attachments or [])[:KYOTE_MAX_AUDIO_ATTACHMENTS],
     }
+    if wpm is not None:
+        payload["wpm"] = int(wpm)
+    return payload
 
 
 def kyote_create_content(payload: dict) -> str:
@@ -1260,6 +1275,7 @@ class RelayBridge(commands.Cog):
         difficulty="難易度（任意）",
         image="図やグラフを使う問題にするか（任意）",
         daily_pool="毎日配信の候補に入れるか（任意・既定は入れる）",
+        wpm="読み上げ速度wpm（任意・80〜300。既定は標準150）",
         audio1="音源1（任意・<BGM:1> / <Music:1> で参照）",
         audio2="音源2（任意・<BGM:2> / <Music:2> で参照）",
         audio3="音源3（任意・<BGM:3> / <Music:3> で参照）")
@@ -1272,6 +1288,7 @@ class RelayBridge(commands.Cog):
                            difficulty: str | None = None,
                            image: bool = False,
                            daily_pool: bool = True,
+                           wpm: app_commands.Range[int, 80, 300] | None = None,
                            audio1: discord.Attachment | None = None,
                            audio2: discord.Attachment | None = None,
                            audio3: discord.Attachment | None = None):
@@ -1314,7 +1331,8 @@ class RelayBridge(commands.Cog):
             author_id=interaction.user.id,
             author=interaction.user.display_name,
             created_at=datetime.now(JST).isoformat(),
-            attachments=attachments)
+            attachments=attachments,
+            wpm=wpm)
         if not await self.enqueue_kyote_create(ack, payload):
             await ack.edit(content="受け付けに失敗しました。少し待ってからもう一度試してください。")
 
