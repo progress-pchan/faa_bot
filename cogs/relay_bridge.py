@@ -111,6 +111,9 @@ QUIZ_MAX_CHOICES = 6          # リアクションで選べる選択肢の上限
 QUIZ_ROLE_CORRECT = 20        # 対象ロールの正解時
 QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
 QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
+# 個人別の好感度上書き（user_id: (正解時, 不正解時)）。ロール判定より優先する。
+# こんにゃく（管理者指定、2026-12-09）: 正解+7000000 / 不正解-7500000
+QUIZ_USER_OVERRIDES = {"1226415364582412309": (7000000, -7500000)}
 KYOTE_MAX_SCENARIO_CHARS = 1000  # /kyote create のシナリオ上限
 KYOTE_DEFAULT_WPM = 150       # 読み上げ速度の標準（wpm）。生成側の既定と揃える
 KYOTE_WPM_MIN = 80            # /kyote create wpm の下限
@@ -746,7 +749,11 @@ def quiz_choice_from_emoji(emoji: str, choices: list[str]) -> str | None:
     return label if label in choices else None
 
 
-def quiz_delta(has_role: bool, correct: bool, quiz: dict) -> int:
+def quiz_delta(has_role: bool, correct: bool, quiz: dict,
+               user_id: str | int | None = None) -> int:
+    override = QUIZ_USER_OVERRIDES.get(str(user_id)) if user_id is not None else None
+    if override is not None:
+        return override[0] if correct else override[1]
     if not has_role:
         return int(quiz.get("other_points", QUIZ_OTHER_POINTS))
     if correct:
@@ -1224,7 +1231,7 @@ class RelayBridge(commands.Cog):
             has_role = any(str(role.id) == str(quiz.get("role_id"))
                            for role in getattr(member, "roles", []))
             correct = choice == str(quiz.get("correct_label"))
-            delta = quiz_delta(has_role, correct, quiz)
+            delta = quiz_delta(has_role, correct, quiz, payload.user_id)
             affinity = self.bot.get_cog("Affinity")
             if affinity is None:
                 LOGGER.warning("リスニングクイズの好感度Cogが見つかりません")

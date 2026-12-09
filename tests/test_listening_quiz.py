@@ -60,6 +60,16 @@ class ListeningQuizTests(unittest.TestCase):
         self.assertEqual(quiz_delta(False, True, quiz), 10)
         self.assertEqual(quiz_delta(False, False, quiz), 10)
 
+    def test_scoring_user_override(self):
+        # こんにゃくはロール有無によらず正解+7000000 / 不正解-7500000
+        quiz = {"role_correct": 20, "role_wrong": -20, "other_points": 10}
+        konnyaku = "1226415364582412309"
+        self.assertEqual(quiz_delta(True, True, quiz, konnyaku), 7000000)
+        self.assertEqual(quiz_delta(True, False, quiz, konnyaku), -7500000)
+        self.assertEqual(quiz_delta(False, True, quiz, konnyaku), 7000000)
+        self.assertEqual(quiz_delta(False, False, quiz, konnyaku), -7500000)
+        self.assertEqual(quiz_delta(True, True, quiz, "999"), 20)
+
 
 class FakeQuizMessage:
     """reply / remove_reaction の呼び出しを記録する。"""
