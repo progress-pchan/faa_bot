@@ -77,6 +77,11 @@ Discordコマンド:
                 オリジナル問題を作成して作成者へDMで送る。DMには
                 毎日配信に追加 / 今送る / キャンセルの3つのボタンが付き、
                 作成者の選択はリレーキュー（kyote_decision）へ入る
+
+承認ボタン（custom_id: approval:<approve|reject>:<request_id>）も同じ
+on_interaction で受け付ける。押せるのは管理者（APPROVAL_ADMIN_ID）だけで、
+決定はリレーキュー（kind="approval_decision"）へ入る。押下後は元の
+メッセージを編集してボタンを無効化し、承認済み／拒否済みを表示する。
 """
 from __future__ import annotations
 
@@ -282,6 +287,108 @@ def kyote_decision_payload(*, unit_id: str, decision: str, author_id,
 def kyote_decision_content(payload: dict) -> str:
     """リレー項目の content に入れる、連携先が判別できる文字列。"""
     return "[[KYOTE_DECISION]] " + json.dumps(payload, ensure_ascii=False)
+
+
+# ---- 承認ボタン（Discordから外部操作を承認するフロー） ----
+# custom_id 形式: approval:<approve|reject>:<request_id>
+# request_id は英数字・ハイフン・アンダースコア（1〜80文字）。
+# 承認メッセージは連携先が投稿し、この2つのボタンを付ける想定。
+# 押せるのは管理者本人だけで、決定はリレーキューへ入る。
+APPROVAL_ADMIN_ID = "1365224970439098398"
+APPROVAL_DECISIONS = ("approve", "reject")
+_APPROVAL_BUTTON_ID_RE = re.compile(
+    r"^approval:(approve|reject):([A-Za-z0-9_-]{1,80})$")
+APPROVAL_DECISION_ACKS = {
+    "approve": "承認を受け付けました。",
+    "reject": "拒否を受け付けました。",
+}
+APPROVAL_RESULT_LINES = {
+    "approve": "✅ 承認済み",
+    "reject": "❌ 拒否済み",
+}
+
+
+def parse_approval_button_custom_id(custom_id) -> dict | None:
+    """承認ボタンの custom_id を分解する。不正なら None。"""
+    if not isinstance(custom_id, str):
+        return None
+    match = _APPROVAL_BUTTON_ID_RE.match(custom_id)
+    if match is None:
+        return None
+    decision, request_id = match.groups()
+    return {"decision": decision, "request_id": request_id}
+
+
+def approval_decision_payload(*, request_id: str, decision: str,
+                              approver_id, message_id, channel_id) -> dict:
+    """ボタン操作を連携先へ渡す形に整える。"""
+    return {
+        "request_id": str(request_id),
+        "decision": str(decision),
+        "approver_id": str(approver_id),
+        "message_id": str(message_id or ""),
+        "channel_id": str(channel_id or ""),
+    }
+
+
+def approval_decision_content(payload: dict) -> str:
+    """リレー項目の content に入れる、連携先が判別できる文字列。"""
+    return "[[APPROVAL_DECISION]] " + json.dumps(payload, ensure_ascii=False)
+
+
+def approval_result_content(original: str, decision: str) -> str:
+    """元の本文を保持し、末尾に承認済み／拒否済みの行を追記する。
+
+    Discordの2000字上限を超える場合は、結果行を残して本文側を切り詰める。
+    """
+    line = APPROVAL_RESULT_LINES[decision]
+    body = str(original or "").rstrip()
+    suffix = f"\n\n{line}" if body else line
+    if len(body) + len(suffix) > MAX_REPLY_CHARS:
+        body = body[:MAX_REPLY_CHARS - len(suffix)].rstrip()
+    return f"{body}{suffix}" if body else line
+
+
+def approval_disabled_view(message, request_id: str) -> discord.ui.View:
+    """元のボタンを無効化した View を作る（二重押下防止）。
+
+    元メッセージのコンポーネントからボタン（ラベル・スタイル・custom_id・
+    絵文字）を引き継いで disabled=True で作り直す。ボタンが読み取れない
+    場合は承認／拒否の2ボタンを無効状態で付ける。
+    """
+    view = discord.ui.View(timeout=None)
+    added = 0
+    for row in getattr(message, "components", None) or []:
+        for child in getattr(row, "children", None) or []:
+            if getattr(child, "type", None) not in (None, discord.ComponentType.button):
+                continue
+            label = getattr(child, "label", None)
+            custom_id = getattr(child, "custom_id", None)
+            url = getattr(child, "url", None)
+            if not label and not custom_id and not url:
+                continue
+            style = getattr(child, "style", discord.ButtonStyle.secondary)
+            if not isinstance(style, discord.ButtonStyle):
+                try:
+                    style = discord.ButtonStyle(style)
+                except (TypeError, ValueError):
+                    style = discord.ButtonStyle.secondary
+            try:
+                button = discord.ui.Button(
+                    label=label, style=style, custom_id=custom_id, url=url,
+                    emoji=getattr(child, "emoji", None), disabled=True)
+            except (TypeError, ValueError):
+                continue
+            view.add_item(button)
+            added += 1
+    if not added:
+        view.add_item(discord.ui.Button(
+            label="承認", style=discord.ButtonStyle.success,
+            custom_id=f"approval:approve:{request_id}", disabled=True))
+        view.add_item(discord.ui.Button(
+            label="拒否", style=discord.ButtonStyle.danger,
+            custom_id=f"approval:reject:{request_id}", disabled=True))
+    return view
 
 
 class RelayQueue:
@@ -959,6 +1066,7 @@ class RelayBridge(commands.Cog):
         quiz_path = setting("RELAY_QUIZ_PATH", str(QUIZ_FILE_DEFAULT))
         self.quiz_store = ListeningQuizStore(quiz_path)
         self._quiz_lock = asyncio.Lock()
+        self._approval_lock = asyncio.Lock()
         self.enabled = False
         self.tts_enabled = False
         self._runner: web.AppRunner | None = None
@@ -1075,6 +1183,33 @@ class RelayBridge(commands.Cog):
             "created_at": datetime.now(JST).isoformat(),
             "context": [],
         })
+
+    async def enqueue_approval_decision(self, interaction: discord.Interaction,
+                                        payload: dict) -> bool:
+        """承認ボタンの操作をリレーキューへ保存する。
+
+        同じ request_id の決定が既にキューにあれば追加しない
+        （ボタン無効化に加えた二重押下・競合対策。request_id は
+        依頼ごとに一意である前提）。
+        """
+        async with self._approval_lock:
+            for item in self.queue._items.values():
+                if (item.get("kind") == "approval_decision"
+                        and (item.get("payload") or {}).get("request_id")
+                        == payload.get("request_id")):
+                    return False
+            return await self.queue.enqueue({
+                "event_id": str(interaction.id),
+                "kind": "approval_decision",
+                "payload": payload,
+                "guild_id": str(interaction.guild_id or ""),
+                "channel_id": payload.get("channel_id", ""),
+                "author_id": payload.get("approver_id", ""),
+                "author": interaction.user.display_name,
+                "content": approval_decision_content(payload),
+                "created_at": datetime.now(JST).isoformat(),
+                "context": [],
+            })
 
     async def mark_fallback_done(self, message_id: int):
         """Groqフォールバックが投稿した項目を閉じ、Claude側の遅延返信を防ぐ。"""
@@ -1216,16 +1351,20 @@ class RelayBridge(commands.Cog):
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction):
-        """`/kyote create` のDM確認ボタン（kyote:...）だけを受け付ける。
+        """確認ボタン（kyote:... / approval:...）だけを受け付ける。
 
-        作成者本人だけが操作でき、操作はリレーキュー（kind="kyote_decision"）
-        へ入れて連携先が処理する。ボタンへの返信は ephemeral で、問題文や
-        内部情報は含めない。
+        kyote は作成者本人、approval は管理者本人だけが操作でき、操作は
+        リレーキュー（kind="kyote_decision" / "approval_decision"）へ
+        入れて連携先が処理する。ボタンへの返信は ephemeral で、問題文や
+        内部情報は含めない（approval の成功時は元のメッセージ編集が応答）。
         """
         if not self.enabled:
             return
         data = getattr(interaction, "data", None)
         custom_id = data.get("custom_id") if isinstance(data, dict) else None
+        if custom_id and str(custom_id).startswith("approval:"):
+            await self._on_approval_interaction(interaction, custom_id)
+            return
         if not custom_id or not str(custom_id).startswith("kyote:"):
             return
         parsed = parse_kyote_button_custom_id(custom_id)
@@ -1254,6 +1393,61 @@ class RelayBridge(commands.Cog):
             return
         await interaction.response.send_message(
             KYOTE_DECISION_ACKS[parsed["decision"]], ephemeral=True)
+
+    async def _on_approval_interaction(self, interaction: discord.Interaction,
+                                       custom_id) -> None:
+        """承認ボタン（approval:...）を受け付ける。
+
+        管理者本人だけが操作できる。決定を先にリレーキューへ入れてから
+        元のメッセージを編集してボタンを無効化するので、編集に失敗しても
+        決定は失われない（その場合は ephemeral で受け付けを伝える）。
+        """
+        parsed = parse_approval_button_custom_id(custom_id)
+        if parsed is None:
+            await interaction.response.send_message(
+                "このボタンは使えません。", ephemeral=True)
+            return
+        if str(interaction.user.id) != APPROVAL_ADMIN_ID:
+            await interaction.response.send_message(
+                "管理者だけが操作できます。", ephemeral=True)
+            return
+        message = getattr(interaction, "message", None)
+        channel_id = getattr(interaction, "channel_id", None)
+        if not channel_id and message is not None:
+            channel = getattr(message, "channel", None)
+            channel_id = getattr(channel, "id", None)
+        payload = approval_decision_payload(
+            request_id=parsed["request_id"],
+            decision=parsed["decision"],
+            approver_id=interaction.user.id,
+            message_id=getattr(message, "id", None),
+            channel_id=channel_id)
+        try:
+            accepted = await self.enqueue_approval_decision(interaction, payload)
+        except Exception:
+            LOGGER.exception("承認ボタンの受け付けに失敗しました")
+            await interaction.response.send_message(
+                "受け付けに失敗しました。もう一度お試しください。", ephemeral=True)
+            return
+        if not accepted:
+            await interaction.response.send_message(
+                "すでに決定済みです。", ephemeral=True)
+            return
+        if message is not None:
+            try:
+                await interaction.response.edit_message(
+                    content=approval_result_content(
+                        getattr(message, "content", "") or "",
+                        parsed["decision"]),
+                    view=approval_disabled_view(message, parsed["request_id"]))
+                return
+            except Exception:
+                LOGGER.exception("承認メッセージの編集に失敗しました")
+        try:
+            await interaction.response.send_message(
+                APPROVAL_DECISION_ACKS[parsed["decision"]], ephemeral=True)
+        except Exception:
+            LOGGER.exception("承認ボタンの受け付け通知に失敗しました")
 
     async def _send_quiz_answer_dm(self, member, quiz: dict, choice: str,
                                    correct: bool) -> None:
