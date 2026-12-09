@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from cogs.relay_bridge import (
-    ListeningQuizStore, RelayBridge, quiz_choice_from_emoji, quiz_delta)
+    ListeningQuizStore, RelayBridge, quiz_choice_from_emoji, quiz_delta,
+    quiz_dm_chunks)
 
 
 def quiz_body(**overrides):
@@ -41,6 +42,24 @@ class ListeningQuizTests(unittest.TestCase):
     def test_register_rejects_bad_correct_label(self):
         status, _ = self.store.register(quiz_body(correct_label="9"))
         self.assertEqual(status, 400)
+
+    def test_register_stores_dm_text(self):
+        status, _ = self.store.register(quiz_body(dm_text="答え: 3\nスクリプト…"))
+        self.assertEqual(status, 200)
+        reopened = ListeningQuizStore(Path(self.tmp.name) / "relay_quiz.json")
+        self.assertEqual(reopened.get("30")["dm_text"], "答え: 3\nスクリプト…")
+
+    def test_register_rejects_bad_dm_text(self):
+        status, _ = self.store.register(quiz_body(dm_text=123))
+        self.assertEqual(status, 400)
+        status, _ = self.store.register(quiz_body(dm_text="x" * 8001))
+        self.assertEqual(status, 400)
+
+    def test_dm_chunks_split_long_text(self):
+        chunks = quiz_dm_chunks("\n".join("a" * 100 for _ in range(50)))
+        self.assertTrue(all(len(c) <= 1900 for c in chunks))
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(quiz_dm_chunks("x" * 4000)[0], "x" * 1900)
 
     def test_record_answer_only_once(self):
         self.store.register(quiz_body())
@@ -89,8 +108,13 @@ class QuizReactionRemoveTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = TemporaryDirectory()
         quiz_path = Path(self.tmp.name) / "relay_quiz.json"
+        self.sent_dms = []
+
+        async def send_dm(content=None):
+            self.sent_dms.append(content)
+
         self.member = SimpleNamespace(
-            id=40, bot=False,
+            id=40, bot=False, send=send_dm,
             roles=[SimpleNamespace(id=1510507219278631104)])
         self.message = FakeQuizMessage()
         self.channel = SimpleNamespace(
@@ -124,6 +148,24 @@ class QuizReactionRemoveTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.cog.quiz_store.has_answered("30", "40"))
         self.assertEqual(len(self.message.replies), 1)
         self.assertEqual(self.message.removed, [("3️⃣", 40)])
+
+    async def test_answer_dm_sent_once_with_script(self):
+        status, _ = self.cog.quiz_store.register(quiz_body(
+            expires_at="2026-12-31T12:00:00+09:00",
+            dm_text="スクリプト: Hello.\n解説: 挨拶です。"))
+        self.assertEqual(status, 200)
+        await self.cog.on_raw_reaction_add(self._payload())
+        self.assertEqual(len(self.sent_dms), 1)
+        self.assertIn("正解: 3", self.sent_dms[0])
+        self.assertIn("スクリプト: Hello.", self.sent_dms[0])
+        self.assertIn("解説: 挨拶です。", self.sent_dms[0])
+        # 2回目のリアクションでは再送しない
+        await self.cog.on_raw_reaction_add(self._payload())
+        self.assertEqual(len(self.sent_dms), 1)
+
+    async def test_no_dm_without_dm_text(self):
+        await self.cog.on_raw_reaction_add(self._payload())
+        self.assertEqual(self.sent_dms, [])
 
     async def test_reaction_removed_for_repeat_answer(self):
         await self.cog.on_raw_reaction_add(self._payload())
