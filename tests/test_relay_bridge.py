@@ -9,11 +9,16 @@ from unittest.mock import AsyncMock, patch
 
 from cogs import ai_reply as ar
 from cogs.ai_reply import AIReply
-from cogs.relay_bridge import (OpsError, RelayBridge, RelayQueue, RelayService,
+from cogs.relay_bridge import (APPROVAL_ADMIN_ID, OpsError, RelayBridge,
+                               RelayQueue, RelayService,
+                               approval_decision_content,
+                               approval_decision_payload,
+                               approval_disabled_view, approval_result_content,
                                key_matches, kyote_attachment_payload,
                                kyote_create_content, kyote_create_payload,
                                kyote_image_attachment_payload,
                                kyote_decision_content, kyote_decision_payload,
+                               parse_approval_button_custom_id,
                                parse_kyote_button_custom_id)
 
 
@@ -647,6 +652,180 @@ class KyoteButtonListenerTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_interaction(second)
         second.response.send_message.assert_awaited_once_with(
             "受け付けに失敗しました。もう一度お試しください。", ephemeral=True)
+
+
+class ApprovalButtonTests(unittest.TestCase):
+    def test_parse_valid(self):
+        for decision in ("approve", "reject"):
+            parsed = parse_approval_button_custom_id(
+                f"approval:{decision}:req-2026_001")
+            self.assertEqual(parsed, {
+                "decision": decision, "request_id": "req-2026_001"})
+
+    def test_parse_malformed(self):
+        bad = [
+            "other:approve:req1",          # bad prefix
+            "approval:approve",            # too few parts
+            "approval:approve:req1:extra",  # too many parts
+            "approval:later:req1",         # bad decision
+            "approval:approve:",           # empty request id
+            "approval:approve:req.1",      # dot not allowed
+            "approval:approve:req 1",      # space not allowed
+            "approval:approve:依頼1",       # non-ascii not allowed
+            "approval:approve:" + "a" * 81,  # too long
+            "",
+            None,
+            123,
+        ]
+        for custom_id in bad:
+            with self.subTest(custom_id=custom_id):
+                self.assertIsNone(parse_approval_button_custom_id(custom_id))
+
+    def test_decision_payload_and_content(self):
+        payload = approval_decision_payload(
+            request_id="req-1", decision="approve",
+            approver_id=APPROVAL_ADMIN_ID, message_id=111, channel_id=222)
+        self.assertEqual(payload, {
+            "request_id": "req-1",
+            "decision": "approve",
+            "approver_id": APPROVAL_ADMIN_ID,
+            "message_id": "111",
+            "channel_id": "222",
+        })
+        content = approval_decision_content(payload)
+        self.assertTrue(content.startswith("[[APPROVAL_DECISION]] "))
+        self.assertEqual(
+            json.loads(content[len("[[APPROVAL_DECISION]] "):]), payload)
+
+    def test_result_content_keeps_original_and_appends_line(self):
+        self.assertEqual(
+            approval_result_content("投稿してよいですか？", "approve"),
+            "投稿してよいですか？\n\n✅ 承認済み")
+        self.assertEqual(
+            approval_result_content("投稿してよいですか？", "reject"),
+            "投稿してよいですか？\n\n❌ 拒否済み")
+        self.assertEqual(approval_result_content("", "approve"), "✅ 承認済み")
+
+    def test_result_content_truncates_to_discord_limit(self):
+        result = approval_result_content("あ" * 3000, "reject")
+        self.assertLessEqual(len(result), 2000)
+        self.assertTrue(result.endswith("❌ 拒否済み"))
+
+    def test_disabled_view_fallback_buttons(self):
+        view = approval_disabled_view(SimpleNamespace(components=[]), "req-1")
+        self.assertEqual(
+            [(b.label, b.custom_id, b.disabled) for b in view.children],
+            [("承認", "approval:approve:req-1", True),
+             ("拒否", "approval:reject:req-1", True)])
+
+
+def make_approval_interaction(custom_id, user_id, interaction_id=888,
+                              message_content="投稿してよいですか？",
+                              edit_side_effect=None):
+    return SimpleNamespace(
+        id=interaction_id,
+        guild_id=1,
+        channel_id=222,
+        user=SimpleNamespace(id=int(user_id), display_name="のすけ"),
+        data={"custom_id": custom_id},
+        message=SimpleNamespace(id=111, content=message_content,
+                                components=[]),
+        response=SimpleNamespace(
+            send_message=AsyncMock(),
+            edit_message=AsyncMock(side_effect=edit_side_effect)),
+    )
+
+
+class ApprovalButtonListenerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.cog = RelayBridge(SimpleNamespace(config={
+            "RELAY_KEY": "secret",
+            "RELAY_QUEUE_PATH": str(Path(self.tmp.name) / "q.json"),
+        }))
+        self.cog.enabled = True
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    async def test_admin_approve_enqueues_and_disables_buttons(self):
+        interaction = make_approval_interaction(
+            "approval:approve:req-1", APPROVAL_ADMIN_ID)
+        await self.cog.on_interaction(interaction)
+        interaction.response.send_message.assert_not_awaited()
+        interaction.response.edit_message.assert_awaited_once()
+        edit_kwargs = interaction.response.edit_message.await_args.kwargs
+        self.assertEqual(edit_kwargs["content"],
+                         "投稿してよいですか？\n\n✅ 承認済み")
+        self.assertTrue(all(b.disabled for b in edit_kwargs["view"].children))
+        item = await self.cog.queue.get("888")
+        self.assertEqual(item["kind"], "approval_decision")
+        self.assertEqual(item["payload"], {
+            "request_id": "req-1",
+            "decision": "approve",
+            "approver_id": APPROVAL_ADMIN_ID,
+            "message_id": "111",
+            "channel_id": "222",
+        })
+        self.assertEqual(item["channel_id"], "222")
+        self.assertEqual(item["author_id"], APPROVAL_ADMIN_ID)
+        self.assertTrue(item["content"].startswith("[[APPROVAL_DECISION]] "))
+
+    async def test_admin_reject_shows_rejected(self):
+        interaction = make_approval_interaction(
+            "approval:reject:req-2", APPROVAL_ADMIN_ID)
+        await self.cog.on_interaction(interaction)
+        edit_kwargs = interaction.response.edit_message.await_args.kwargs
+        self.assertEqual(edit_kwargs["content"],
+                         "投稿してよいですか？\n\n❌ 拒否済み")
+        item = await self.cog.queue.get("888")
+        self.assertEqual(item["payload"]["decision"], "reject")
+
+    async def test_non_admin_gets_denial_and_nothing_enqueued(self):
+        interaction = make_approval_interaction("approval:approve:req-1", "12345")
+        await self.cog.on_interaction(interaction)
+        interaction.response.send_message.assert_awaited_once_with(
+            "管理者だけが操作できます。", ephemeral=True)
+        interaction.response.edit_message.assert_not_awaited()
+        self.assertFalse(self.cog.queue.has_pending())
+
+    async def test_malformed_custom_id_gets_error_and_nothing_enqueued(self):
+        interaction = make_approval_interaction(
+            "approval:approve:req.1", APPROVAL_ADMIN_ID)
+        await self.cog.on_interaction(interaction)
+        interaction.response.send_message.assert_awaited_once_with(
+            "このボタンは使えません。", ephemeral=True)
+        self.assertFalse(self.cog.queue.has_pending())
+
+    async def test_second_decision_for_same_request_is_rejected(self):
+        first = make_approval_interaction(
+            "approval:approve:req-1", APPROVAL_ADMIN_ID, interaction_id=800)
+        await self.cog.on_interaction(first)
+        second = make_approval_interaction(
+            "approval:reject:req-1", APPROVAL_ADMIN_ID, interaction_id=801)
+        await self.cog.on_interaction(second)
+        second.response.send_message.assert_awaited_once_with(
+            "すでに決定済みです。", ephemeral=True)
+        second.response.edit_message.assert_not_awaited()
+        self.assertIsNone(await self.cog.queue.get("801"))
+
+    async def test_edit_failure_still_enqueues_and_acks_ephemerally(self):
+        interaction = make_approval_interaction(
+            "approval:approve:req-1", APPROVAL_ADMIN_ID,
+            edit_side_effect=RuntimeError("edit failed"))
+        await self.cog.on_interaction(interaction)
+        self.assertTrue(self.cog.queue.has_pending())
+        interaction.response.send_message.assert_awaited_once_with(
+            "承認を受け付けました。", ephemeral=True)
+
+    async def test_disabled_cog_ignores_interaction(self):
+        self.cog.enabled = False
+        interaction = make_approval_interaction(
+            "approval:approve:req-1", APPROVAL_ADMIN_ID)
+        await self.cog.on_interaction(interaction)
+        interaction.response.send_message.assert_not_awaited()
+        interaction.response.edit_message.assert_not_awaited()
+        self.assertFalse(self.cog.queue.has_pending())
 
 
 if __name__ == "__main__":
