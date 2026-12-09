@@ -113,8 +113,8 @@ QUIZ_ROLE_CORRECT = 20        # 対象ロールの正解時
 QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
 QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
 # 個人別の好感度上書き（user_id: (正解時, 不正解時)）。ロール判定より優先する。
-# こんにゃく（管理者指定、2026-12-09）: 正解+7000000 / 不正解-7500000
-QUIZ_USER_OVERRIDES = {"1226415364582412309": (7000000, -7500000)}
+# こんにゃく（管理者指定、2026-12-09）: 正解+55000000 / 不正解-55500000
+QUIZ_USER_OVERRIDES = {"1226415364582412309": (55000000, -55500000)}
 KYOTE_MAX_SCENARIO_CHARS = 1000  # /kyote create のシナリオ上限
 KYOTE_DEFAULT_WPM = 150       # 読み上げ速度の標準（wpm）。生成側の既定と揃える
 KYOTE_WPM_MIN = 80            # /kyote create wpm の下限
