@@ -67,6 +67,7 @@ Discordコマンド:
   /kyote create scenario:<大まかなシナリオ> section:<大問（任意）> difficulty:<難易度（任意）>
                 image:<図を使うか（任意）> daily_pool:<毎日配信候補に入れるか（任意・既定True）>
                 wpm:<読み上げ速度（任意・80〜300、既定は標準150）>
+                image_file:<問題と一緒に配信する画像1枚（任意）>
                 audio1:<音源1（任意）> audio2:<音源2（任意）> audio3:<音源3（任意）>
                 シナリオ内の <BGM:1> / <Music:1> などで音源を参照できる
                 シナリオをリレーキューへ入れ、連携先Claudeが共テ仕様の
@@ -123,6 +124,8 @@ KYOTE_DIFFICULTIES = ("易", "標準", "難")
 KYOTE_AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a"}
 KYOTE_MAX_AUDIO_BYTES = 8 * 1024 * 1024
 KYOTE_MAX_AUDIO_ATTACHMENTS = 3
+KYOTE_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+KYOTE_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 STATE_PENDING = "pending"
 STATE_PROCESSING = "processing"
@@ -170,15 +173,38 @@ def kyote_attachment_payload(index: int, *, filename: str, url: str, size: int,
     }
 
 
+def kyote_image_attachment_payload(*, filename: str, url: str, size: int,
+                                   content_type: str | None) -> dict:
+    """`/kyote create` の画像添付（1枚）を連携先へ渡す形に整える。
+
+    添付された画像は問題の図としてそのまま使われ、DMプレビューと
+    問題配信（今送る・毎日配信）のときに音声と一緒に出される。
+    """
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in KYOTE_IMAGE_EXTENSIONS and not str(content_type or "").startswith("image/"):
+        raise ValueError("unsupported image file")
+    if int(size) > KYOTE_MAX_IMAGE_BYTES:
+        raise ValueError("image file too large")
+    return {
+        "filename": Path(filename or "image").name,
+        "url": url,
+        "size": int(size),
+        "content_type": content_type or "",
+    }
+
+
 def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str | None,
                          image: bool, daily_pool: bool, guild_id, channel_id,
                          author_id, author: str, created_at: str,
                          attachments: list[dict] | None = None,
-                         wpm: int | None = None) -> dict:
+                         wpm: int | None = None,
+                         image_attachment: dict | None = None) -> dict:
     """`/kyote create` の入力を連携先へ渡す形に整える。
 
     wpm は読み上げ速度（words per minute）の任意指定。未指定なら
     payload に含めず、生成側の標準（KYOTE_DEFAULT_WPM）で読む。
+    image_attachment は利用者が添付した画像1枚。あれば図を使う問題
+    として扱い（image=True）、生成側はその画像を問題の図に使う。
     """
     if wpm is not None and (isinstance(wpm, bool) or not isinstance(wpm, int)
                             or not KYOTE_WPM_MIN <= wpm <= KYOTE_WPM_MAX):
@@ -187,7 +213,7 @@ def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str 
         "scenario": scenario.strip()[:KYOTE_MAX_SCENARIO_CHARS],
         "section": section or "auto",
         "difficulty": difficulty or "標準",
-        "image": bool(image),
+        "image": bool(image) or image_attachment is not None,
         "daily_pool": bool(daily_pool),
         "guild_id": str(guild_id or ""),
         "channel_id": str(channel_id or ""),
@@ -198,6 +224,8 @@ def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str 
     }
     if wpm is not None:
         payload["wpm"] = int(wpm)
+    if image_attachment is not None:
+        payload["image_attachment"] = dict(image_attachment)
     return payload
 
 
@@ -1283,6 +1311,7 @@ class RelayBridge(commands.Cog):
         image="図やグラフを使う問題にするか（任意）",
         daily_pool="毎日配信の候補に入れるか（任意・既定は入れる）",
         wpm="読み上げ速度wpm（任意・80〜300。既定は標準150）",
+        image_file="問題と一緒に配信する画像1枚（任意・png/jpg/webp/gif、8MBまで）",
         audio1="音源1（任意・<BGM:1> / <Music:1> で参照）",
         audio2="音源2（任意・<BGM:2> / <Music:2> で参照）",
         audio3="音源3（任意・<BGM:3> / <Music:3> で参照）")
@@ -1296,6 +1325,7 @@ class RelayBridge(commands.Cog):
                            image: bool = False,
                            daily_pool: bool = True,
                            wpm: app_commands.Range[int, 80, 300] | None = None,
+                           image_file: discord.Attachment | None = None,
                            audio1: discord.Attachment | None = None,
                            audio2: discord.Attachment | None = None,
                            audio3: discord.Attachment | None = None):
@@ -1308,6 +1338,20 @@ class RelayBridge(commands.Cog):
             await interaction.response.send_message(
                 "シナリオが空です。", ephemeral=True)
             return
+        image_attachment = None
+        if image_file is not None:
+            try:
+                image_attachment = kyote_image_attachment_payload(
+                    filename=image_file.filename,
+                    url=image_file.url,
+                    size=image_file.size,
+                    content_type=image_file.content_type)
+            except ValueError as error:
+                message = ("画像ファイルが大きすぎます（8MBまで）。"
+                           if str(error) == "image file too large"
+                           else "画像は png / jpg / webp / gif で送ってください。")
+                await interaction.response.send_message(message, ephemeral=True)
+                return
         attachments = []
         try:
             for attachment in (audio1, audio2, audio3):
@@ -1339,7 +1383,8 @@ class RelayBridge(commands.Cog):
             author=interaction.user.display_name,
             created_at=datetime.now(JST).isoformat(),
             attachments=attachments,
-            wpm=wpm)
+            wpm=wpm,
+            image_attachment=image_attachment)
         if not await self.enqueue_kyote_create(ack, payload):
             await ack.edit(content="受け付けに失敗しました。少し待ってからもう一度試してください。")
 
