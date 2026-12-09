@@ -12,6 +12,7 @@ from cogs.ai_reply import AIReply
 from cogs.relay_bridge import (OpsError, RelayBridge, RelayQueue, RelayService,
                                key_matches, kyote_attachment_payload,
                                kyote_create_content, kyote_create_payload,
+                               kyote_image_attachment_payload,
                                kyote_decision_content, kyote_decision_payload,
                                parse_kyote_button_custom_id)
 
@@ -188,6 +189,39 @@ class RelayServiceTests(unittest.IsolatedAsyncioTestCase):
             kyote_attachment_payload(
                 1, filename="big.mp3", url="https://example.invalid/big.mp3",
                 size=9 * 1024 * 1024, content_type="audio/mpeg")
+
+    def test_kyote_image_attachment_payload(self):
+        payload = kyote_image_attachment_payload(
+            filename="figure.png", url="https://example.invalid/figure.png",
+            size=123, content_type="image/png")
+        self.assertEqual(payload["filename"], "figure.png")
+        with self.assertRaises(ValueError):
+            kyote_image_attachment_payload(
+                filename="note.txt", url="https://example.invalid/note.txt",
+                size=123, content_type="text/plain")
+        with self.assertRaises(ValueError):
+            kyote_image_attachment_payload(
+                filename="big.jpg", url="https://example.invalid/big.jpg",
+                size=9 * 1024 * 1024, content_type="image/jpeg")
+
+    def test_kyote_payload_image_attachment(self):
+        image_attachment = kyote_image_attachment_payload(
+            filename="figure.webp", url="https://example.invalid/figure.webp",
+            size=123, content_type="image/webp")
+        payload = kyote_create_payload(
+            scenario="テスト", section=None, difficulty=None,
+            image=False, daily_pool=True, guild_id=None, channel_id=5,
+            author_id=7, author="質問者", created_at="2026-12-09T14:00:00+09:00",
+            image_attachment=image_attachment)
+        # 画像を添付したら図を使う問題として扱う
+        self.assertTrue(payload["image"])
+        self.assertEqual(payload["image_attachment"], image_attachment)
+        payload = kyote_create_payload(
+            scenario="テスト", section=None, difficulty=None,
+            image=False, daily_pool=True, guild_id=None, channel_id=5,
+            author_id=7, author="質問者", created_at="2026-12-09T14:00:00+09:00")
+        self.assertFalse(payload["image"])
+        self.assertNotIn("image_attachment", payload)
 
     def test_kyote_payload_defaults(self):
         payload = kyote_create_payload(
