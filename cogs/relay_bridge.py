@@ -25,10 +25,13 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
                              done にする。操作の解釈は連携先が行い、Botは
                              操作名と引数の検証だけを行う
   POST /relay/quiz/register  {guild_id, channel_id, message_id, question_id,
-                             choices, correct_label, role_id, expires_at?}
+                             choices, correct_label, role_id, expires_at?,
+                             dm_text?}
                              リスニングクイズの回答メッセージを登録する。
                              登録済みメッセージへのリアクションで正誤を判定し、
-                             ロールに応じた好感度を加減する
+                             ロールに応じた好感度を加減する。dm_text（答え・
+                             スクリプト・解説）があれば、初回回答した本人へ
+                             DMで送る（DMが閉じていれば送らず判定だけ行う）
 
 読み上げ（TTS）も同じサーバーで受け渡す。生成はこのVMでは行わず、
 Muse の VM 上の常駐デーモンが VOICEVOX で生成して音声ファイルを戻し、
@@ -112,6 +115,7 @@ QUIZ_MAX_CHOICES = 6          # リアクションで選べる選択肢の上限
 QUIZ_ROLE_CORRECT = 20        # 対象ロールの正解時
 QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
 QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
+QUIZ_DM_TEXT_MAX_CHARS = 8000  # 回答後DM（答え・スクリプト・解説）の上限。2000字ごとに分割送信
 # 個人別の好感度上書き（user_id: (正解時, 不正解時)）。ロール判定より優先する。
 # こんにゃく（管理者指定、2026-12-09）: 正解+55000000 / 不正解-55500000
 QUIZ_USER_OVERRIDES = {"1226415364582412309": (55000000, -55500000)}
@@ -789,6 +793,28 @@ def quiz_delta(has_role: bool, correct: bool, quiz: dict,
     return int(quiz.get("role_wrong", QUIZ_ROLE_WRONG))
 
 
+def quiz_dm_chunks(text: str, limit: int = 1900) -> list[str]:
+    """DM本文をDiscordの2000字上限に収まるよう行単位で分割する。"""
+    chunks: list[str] = []
+    current = ""
+    for line in str(text).split("\n"):
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 class ListeningQuizStore:
     """リスニングクイズの登録と回答済み記録。JSONファイルに永続化する。"""
 
@@ -837,6 +863,12 @@ class ListeningQuizStore:
         other_points = _quiz_points(body.get("other_points"), QUIZ_OTHER_POINTS)
         if role_correct is None or role_wrong is None or other_points is None:
             return 400, {"error": "points must be integers from -100 to 100"}
+        dm_text = body.get("dm_text")
+        if dm_text is None:
+            dm_text = ""
+        if not isinstance(dm_text, str) or len(dm_text) > QUIZ_DM_TEXT_MAX_CHARS:
+            return 400, {"error": "dm_text must be a string of at most 8000 characters"}
+        dm_text = dm_text.strip()
         expires_at = str(body.get("expires_at") or "").strip()
         if expires_at:
             try:
@@ -856,6 +888,7 @@ class ListeningQuizStore:
             "role_wrong": role_wrong,
             "other_points": other_points,
             "expires_at": expires_at,
+            "dm_text": dm_text,
             "answers": existing.get("answers", {}) if isinstance(existing.get("answers"), dict) else {},
             "created_at": datetime.now(JST).isoformat(),
         }
@@ -1222,6 +1255,25 @@ class RelayBridge(commands.Cog):
         await interaction.response.send_message(
             KYOTE_DECISION_ACKS[parsed["decision"]], ephemeral=True)
 
+    async def _send_quiz_answer_dm(self, member, quiz: dict, choice: str,
+                                   correct: bool) -> None:
+        """初回回答者へ答え・スクリプト・解説（dm_text）をDMする。
+
+        dm_text が無い登録では何もしない。DMが閉じている等で送れなくても
+        判定・好感度には影響させず、ログだけ残す。
+        """
+        dm_text = str(quiz.get("dm_text") or "").strip()
+        if not dm_text:
+            return
+        result = "⭕ 正解！" if correct else "❌ 不正解。"
+        header = (f"{quiz.get('question_id')} {result} "
+                  f"あなたの回答: {choice} / 正解: {quiz.get('correct_label')}")
+        try:
+            for chunk in quiz_dm_chunks(f"{header}\n\n{dm_text}"):
+                await member.send(content=chunk)
+        except discord.HTTPException:
+            LOGGER.exception("リスニングクイズの回答DM送信に失敗しました")
+
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
         if not self.enabled or payload.guild_id is None:
@@ -1293,6 +1345,7 @@ class RelayBridge(commands.Cog):
                         everyone=False, users=True, roles=False, replied_user=False))
             except discord.HTTPException:
                 LOGGER.exception("リスニングクイズの結果投稿に失敗しました")
+            await self._send_quiz_answer_dm(member, quiz, choice, correct)
             await self._remove_quiz_reaction(payload)
 
 
