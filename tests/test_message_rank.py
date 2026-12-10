@@ -1,4 +1,5 @@
 """message_rank（ユーザーメッセージランキング）の単体テスト。"""
+import asyncio
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -8,8 +9,8 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cogs.message_rank import (build_judge_prompt, make_user_record,
-                               parse_judge_response, parse_sort,
-                               pick_candidates, rank_data)
+                               parse_judge_response, parse_sort, rank_data,
+                               tournament_judge)
 
 
 def fake_message(content="本文", reactions=(), attachments=(), created_at=None,
@@ -84,22 +85,47 @@ class RankDataTests(unittest.TestCase):
         self.assertEqual([r["length"] for r in top], [1, 3, 5])
 
 
-class CandidateTests(unittest.TestCase):
-    def test_under_limit_returns_all_with_content(self):
-        records = [make_user_record(fake_message(content=f"msg{i}")) for i in range(5)]
-        records.append(make_user_record(fake_message(content="")))
-        self.assertEqual(len(pick_candidates(records, limit=60)), 5)
+class TournamentTests(unittest.TestCase):
+    """judge_fn を「文字数が多い順」の決定的な判定に差し替えて検証する。"""
 
-    def test_over_limit_mixes_top_reactions(self):
-        records = []
-        for i in range(100):
-            records.append(make_user_record(fake_message(
-                content=f"msg{i}", reactions=[reaction(i)],
-                created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))))
-        picked = pick_candidates(records, limit=60)
-        self.assertEqual(len(picked), 60)
-        contents = {r["content"] for r in picked}
-        self.assertIn("msg99", contents)  # リアクション最多は必ず入る
+    def make_records(self, n):
+        return [make_user_record(fake_message(content="あ" * (i + 1)))
+                for i in range(n)]
+
+    def fake_judge(self, calls):
+        async def judge(candidates, count):
+            calls.append(len(candidates))
+            ranked = sorted(candidates, key=lambda r: r["length"], reverse=True)
+            return [(r, "理由") for r in ranked[:count]]
+        return judge
+
+    def test_small_pool_single_call(self):
+        calls = []
+        result = asyncio.run(tournament_judge(
+            self.fake_judge(calls), self.make_records(5), 3, chunk_size=60))
+        self.assertEqual(calls, [5])
+        self.assertEqual([r["length"] for r, _ in result], [5, 4, 3])
+
+    def test_all_messages_judged_and_global_top_wins(self):
+        calls = []
+        result = asyncio.run(tournament_judge(
+            self.fake_judge(calls), self.make_records(200), 5,
+            chunk_size=60, keep_per_chunk=10))
+        # 予選: 60,60,60,20 → 決勝40 の計5回、全200件が予選に入る
+        self.assertEqual(sorted(calls), [20, 40, 60, 60, 60])
+        self.assertEqual([r["length"] for r, _ in result],
+                         [200, 199, 198, 197, 196])
+
+    def test_chunk_failure_is_skipped(self):
+        async def flaky(candidates, count):
+            if any(r["length"] == 1 for r in candidates):
+                raise RuntimeError("boom")
+            ranked = sorted(candidates, key=lambda r: r["length"], reverse=True)
+            return [(r, "") for r in ranked[:count]]
+
+        result = asyncio.run(tournament_judge(
+            flaky, self.make_records(120), 3, chunk_size=60, keep_per_chunk=10))
+        self.assertEqual([r["length"] for r, _ in result], [120, 119, 118])
 
 
 class JudgeTests(unittest.TestCase):
