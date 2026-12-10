@@ -28,7 +28,9 @@ MAX_COUNT = 25
 DEFAULT_COUNT = 10
 SNIPPET_LEN = 80
 CONTENT_LEN = 200          # 主観判定で Groq に渡す1件あたりの本文上限
-MAX_CANDIDATES = 60        # 主観判定の候補上限（無料枠を抑える）
+CHUNK_SIZE = 60            # 主観判定1回あたりの候補上限（無料枠と判定精度のため）
+KEEP_PER_CHUNK = 10        # 予選1チャンクから決勝へ残す件数
+JUDGE_CONCURRENCY = 3      # Groqへ同時に送る判定数
 GROQ_MODEL = "openai/gpt-oss-20b"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 REQUEST_TIMEOUT_SECONDS = 60
@@ -106,19 +108,50 @@ def rank_data(records: list[dict], sort_key: str, limit: int) -> list[dict]:
     return pool[:limit]
 
 
-def pick_candidates(records: list[dict], limit: int = MAX_CANDIDATES) -> list[dict]:
-    """主観判定の候補を選ぶ。リアクション上位半分＋時系列の等間隔サンプル半分。"""
-    pool = [r for r in records if r["content"]]
-    if len(pool) <= limit:
-        return pool
-    half = limit // 2
-    by_reaction = sorted(pool, key=lambda r: r["reactions_total"], reverse=True)[:half]
-    chosen_ids = {id(r) for r in by_reaction}
-    rest = sorted((r for r in pool if id(r) not in chosen_ids),
-                  key=lambda r: r["created_at"])
-    step = len(rest) / max(1, limit - half)
-    sampled = [rest[int(i * step)] for i in range(limit - half)]
-    return by_reaction + sampled
+async def tournament_judge(judge_fn, records: list[dict], count: int,
+                           chunk_size: int = CHUNK_SIZE,
+                           keep_per_chunk: int = KEEP_PER_CHUNK,
+                           concurrency: int = JUDGE_CONCURRENCY,
+                           on_progress=None) -> list[tuple[dict, str]]:
+    """全メッセージを主観判定するトーナメント方式。
+
+    候補が chunk_size 以下なら1回で判定。それより多ければチャンクごとに
+    予選判定して上位を残し、chunk_size 以下になるまで繰り返してから決勝判定。
+    judge_fn(candidates, count) -> [(record, 理由), ...] を想定。
+    on_progress(予選ラウンド数, チャンク数, 残り件数) は任意のコールバック。
+    """
+    pool = list(records)
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def judge_limited(candidates, n):
+        async with semaphore:
+            return await judge_fn(candidates, n)
+
+    round_no = 0
+    while len(pool) > chunk_size:
+        round_no += 1
+        chunks = [pool[i:i + chunk_size]
+                  for i in range(0, len(pool), chunk_size)]
+        keep = max(count, keep_per_chunk)
+        results = await asyncio.gather(
+            *(judge_limited(chunk, keep) for chunk in chunks),
+            return_exceptions=True)
+        winners: list[dict] = []
+        failures = 0
+        for result in results:
+            if isinstance(result, Exception):
+                failures += 1
+                LOGGER.warning("予選判定チャンク失敗: %s", result)
+                continue
+            winners.extend(record for record, _ in result)
+        if not winners:
+            raise RuntimeError("主観判定がすべて失敗しました")
+        if failures:
+            LOGGER.warning("予選判定 %d/%d チャンク失敗", failures, len(chunks))
+        pool = winners
+        if on_progress is not None:
+            await on_progress(round_no, len(chunks), len(pool))
+    return await judge_limited(pool, count)
 
 
 def build_judge_prompt(criterion: str, candidates: list[dict], count: int) -> str:
@@ -272,13 +305,24 @@ class MessageRank(commands.Cog):
                 pages = _paginate(header, entries,
                                   "条件に合うメッセージは見つからなかったよ。")
             else:
-                candidates = pick_candidates(records)
+                candidates = [r for r in records if r["content"]]
+                if not candidates:
+                    await status.edit(
+                        content=header + "\n本文のあるメッセージがなかったよ。",
+                        view=None)
+                    return
                 await status.edit(
-                    content=f"🤔 候補{len(candidates)}件を「{key}」で判定中…")
-                judged = await self._judge(key, candidates, count)
-                if len(records) > len(candidates):
-                    header += (f"\n-# 主観判定の候補は{len(candidates)}件"
-                               "（リアクション上位＋等間隔サンプル）")
+                    content=f"🤔 全{len(candidates)}件を「{key}」で判定中…")
+
+                async def on_progress(round_no, chunks, remaining):
+                    await status.edit(
+                        content=(f"🤔 「{key}」予選{round_no}回戦終了"
+                                 f"（{chunks}グループ判定、残り{remaining}件）…"))
+
+                judged = await tournament_judge(
+                    lambda cands, n: self._judge(key, cands, n),
+                    candidates, count, on_progress=on_progress)
+                header += f"\n-# 主観判定：全{len(candidates)}件をAIが判定"
                 entries = [format_entry(i, r, reason or "（理由なし）")
                            for i, (r, reason) in enumerate(judged, 1)]
                 pages = _paginate(header, entries,
