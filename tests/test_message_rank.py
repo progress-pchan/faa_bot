@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cogs.message_rank import (build_judge_prompt, make_user_record,
-                               parse_judge_response, parse_sort, rank_data,
-                               tournament_judge)
+from cogs.message_rank import (build_final_task_content, build_judge_prompt,
+                               make_user_record, parse_judge_response,
+                               parse_sort, rank_data, reduce_pool)
 
 
 def fake_message(content="本文", reactions=(), attachments=(), created_at=None,
@@ -62,6 +62,12 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(r["snippet"], "（本文なし）")
         self.assertEqual(r["length"], 0)
 
+    def test_judge_content_strips_urls(self):
+        r = make_user_record(fake_message(
+            content="見て https://example.com/very/long/path すごい"))
+        self.assertEqual(r["content"], "見て すごい")
+        self.assertIn("https://", r["snippet"])
+
 
 class RankDataTests(unittest.TestCase):
     def setUp(self):
@@ -99,22 +105,22 @@ class TournamentTests(unittest.TestCase):
             return [(r, "理由") for r in ranked[:count]]
         return judge
 
-    def test_small_pool_single_call(self):
+    def test_small_pool_no_judging(self):
         calls = []
-        result = asyncio.run(tournament_judge(
-            self.fake_judge(calls), self.make_records(5), 3, chunk_size=60))
-        self.assertEqual(calls, [5])
-        self.assertEqual([r["length"] for r, _ in result], [5, 4, 3])
+        pool = asyncio.run(reduce_pool(
+            self.fake_judge(calls), self.make_records(5), 3, stop_at=30))
+        self.assertEqual(calls, [])
+        self.assertEqual(len(pool), 5)
 
-    def test_all_messages_judged_and_global_top_wins(self):
+    def test_all_messages_judged_and_top_survives(self):
         calls = []
-        result = asyncio.run(tournament_judge(
+        pool = asyncio.run(reduce_pool(
             self.fake_judge(calls), self.make_records(200), 5,
-            chunk_size=60, keep_per_chunk=10))
-        # 予選: 60,60,60,20 → 決勝40 の計5回、全200件が予選に入る
-        self.assertEqual(sorted(calls), [20, 40, 60, 60, 60])
-        self.assertEqual([r["length"] for r, _ in result],
-                         [200, 199, 198, 197, 196])
+            stop_at=30, chunk_size=30, keep_per_chunk=10))
+        # 予選1: 30×6+20 → 70件、予選2: 30+30+10 → 30件で終了
+        self.assertEqual(sorted(calls), [10, 20, 30, 30, 30, 30, 30, 30, 30, 30])
+        self.assertEqual(len(pool), 30)
+        self.assertIn(200, [r["length"] for r in pool])
 
     def test_chunk_failure_is_skipped(self):
         async def flaky(candidates, count):
@@ -123,9 +129,21 @@ class TournamentTests(unittest.TestCase):
             ranked = sorted(candidates, key=lambda r: r["length"], reverse=True)
             return [(r, "") for r in ranked[:count]]
 
-        result = asyncio.run(tournament_judge(
-            flaky, self.make_records(120), 3, chunk_size=60, keep_per_chunk=10))
-        self.assertEqual([r["length"] for r, _ in result], [120, 119, 118])
+        pool = asyncio.run(reduce_pool(
+            flaky, self.make_records(60), 3,
+            stop_at=30, chunk_size=30, keep_per_chunk=10))
+        self.assertIn(60, [r["length"] for r in pool])
+
+
+class FinalTaskTests(unittest.TestCase):
+    def test_content(self):
+        finalists = [make_user_record(fake_message(content="候補です"))]
+        text = build_final_task_content("nosuke", "やさしさ", finalists, 10, 500)
+        self.assertIn("ランキング決勝判定", text)
+        self.assertIn("やさしさ", text)
+        self.assertIn("全500件", text)
+        self.assertIn("1. 候補です", text)
+        self.assertIn("https://example.com/m", text)
 
 
 class JudgeTests(unittest.TestCase):
