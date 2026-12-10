@@ -1168,6 +1168,25 @@ class RelayBridge(commands.Cog):
             "context": [],
         })
 
+    async def enqueue_task(self, anchor_message: discord.Message, kind: str,
+                           content: str, author: str = "") -> bool:
+        """Bot発のタスク（ランキング決勝判定など）をリレーキューへ保存する。
+
+        連携先Claudeの返信は anchor_message へのリプライとして投稿される。
+        """
+        guild = anchor_message.guild
+        return await self.queue.enqueue({
+            "event_id": str(anchor_message.id),
+            "kind": kind,
+            "guild_id": str(guild.id) if guild else "",
+            "channel_id": str(anchor_message.channel.id),
+            "author_id": "",
+            "author": author,
+            "content": content,
+            "created_at": datetime.now(JST).isoformat(),
+            "context": [],
+        })
+
     async def enqueue_kyote_decision(self, interaction: discord.Interaction,
                                      payload: dict) -> bool:
         """DM確認ボタンの操作をリレーキューへ保存する。"""
