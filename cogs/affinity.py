@@ -34,6 +34,7 @@ SIZE_MULTIPLIERS = {"small": 0.5, "medium": 1.0, "big": 2.0}
 CHAT_POINTS = 1               # 抽選なし
 CHAT_COOLDOWN = 600           # 10分に1回まで
 CHAT_DAILY_LIMIT = 5          # チャット由来の加点は1日最大5
+RELAY_AUTO_MAX_AMOUNT = 20    # 連携先（Pちゃん）の判断による自発的増減の1回上限。クイズの±20と同幅
 IDLE_GRACE_DAYS = 5
 IDLE_PENALTY = 3
 IDLE_PENALTY_MAX = 30
@@ -50,6 +51,7 @@ LABELS = {
     "idle": "タスクなし",
     "admin": "管理者による調整",
     "quiz": "リスニングクイズ",
+    "relay_auto": "Pちゃんの判断",
 }
 
 SCHEMA = """
@@ -237,6 +239,39 @@ class Affinity(commands.Cog):
                 (user_id, amount, message_id, note, self._today(now), now.isoformat()),
             )
         # 好感度は全サーバー共通なので全ランキングの結果を無効化する。
+        self._rank_cache.clear()
+        return before, after
+
+    def adjust_by_relay(self, user_id: int, amount: int, reason: str,
+                        now: datetime) -> tuple[int, int]:
+        """連携先（Pちゃん）がチャットの様子を見て判断した自発的な増減。
+
+        管理者調整（adjust_by_admin）と違いメンションに紐付かない。
+        1回の幅は RELAY_AUTO_MAX_AMOUNT まで。日次上限やタスク利用状態は
+        変えず、履歴（reason='relay_auto'）に理由を残すだけにする。
+        チャンネルへの投稿は行わない（静かに変える）。
+        """
+        reason = (reason or "").strip() or "理由未指定"
+        if amount == 0 or abs(amount) > RELAY_AUTO_MAX_AMOUNT:
+            raise ValueError(
+                f"増減値は0以外の整数で、±{RELAY_AUTO_MAX_AMOUNT}以内にしてください。")
+        if len(reason) > 200:
+            raise ValueError("理由は200文字以内にしてください。")
+        with self.db:
+            self._ensure(user_id)
+            row = self.db.execute(
+                "SELECT points FROM affinity WHERE user_id=?", (user_id,)).fetchone()
+            before = row["points"]
+            after = before + amount
+            note = json.dumps({"source": "relay", "reason": reason},
+                              ensure_ascii=False)
+            self.db.execute("UPDATE affinity SET points=?,updated_at=? WHERE user_id=?",
+                            (after, now.isoformat(), user_id))
+            self.db.execute(
+                "INSERT INTO affinity_log (user_id,delta,reason,ref_id,note,day,created_at) "
+                "VALUES (?,?,'relay_auto',NULL,?,?,?)",
+                (user_id, amount, note, self._today(now), now.isoformat()),
+            )
         self._rank_cache.clear()
         return before, after
 
