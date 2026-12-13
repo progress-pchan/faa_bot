@@ -24,6 +24,13 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
                              結果は元のメンションへの返信でBotが投稿し、項目を
                              done にする。操作の解釈は連携先が行い、Botは
                              操作名と引数の検証だけを行う
+  POST /relay/affinity-adjust {user_id, amount, reason?}
+                             連携先Claude（Pちゃん）が公開チャンネルの
+                             会話を見て判断した好感度の自発的な増減。
+                             メンションには紐付かない。amount は0以外の
+                             整数で±20まで（クイズの±20と同幅）。対象は
+                             サーバーメンバーのみでBotは対象外。履歴に
+                             理由を残すだけで、チャンネルへは投稿しない
   POST /relay/quiz/register  {guild_id, channel_id, message_id, question_id,
                              choices, correct_label, role_id, expires_at?,
                              dm_text?}
@@ -127,6 +134,8 @@ QUIZ_MAX_CHOICES = 6          # リアクションで選べる選択肢の上限
 QUIZ_ROLE_CORRECT = 20        # 対象ロールの正解時
 QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
 QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
+AFFINITY_AUTO_MAX_AMOUNT = 20  # 自発的好感度増減の1回上限（affinity.RELAY_AUTO_MAX_AMOUNTと揃える）
+AFFINITY_AUTO_REASON_MAX_CHARS = 200
 QUIZ_DM_TEXT_MAX_CHARS = 8000  # 回答後DM（答え・スクリプト・解説）の上限。2000字ごとに分割送信
 # 個人別の好感度上書き（user_id: (正解時, 不正解時)）。ロール判定より優先する。
 # こんにゃく（管理者指定、2026-12-09）: 正解+55000000 / 不正解-55500000
@@ -170,6 +179,35 @@ def key_matches(provided: str | None, expected: str | None) -> bool:
     if not provided or not expected:
         return False
     return hmac.compare_digest(provided, expected)
+
+
+def parse_affinity_adjust_payload(body) -> dict:
+    """`POST /relay/affinity-adjust` の本文を検証して正規化する。
+
+    不正な場合は ValueError（メッセージはそのままエラー応答に使う）。
+    """
+    if not isinstance(body, dict):
+        raise ValueError("json body is required")
+    user_id = body.get("user_id")
+    if isinstance(user_id, int) and not isinstance(user_id, bool):
+        user_id = str(user_id)
+    if not isinstance(user_id, str) or not user_id.isdigit():
+        raise ValueError("user_id is required")
+    amount = body.get("amount")
+    if isinstance(amount, bool) or not isinstance(amount, int):
+        raise ValueError("amount must be an integer")
+    if amount == 0 or abs(amount) > AFFINITY_AUTO_MAX_AMOUNT:
+        raise ValueError(
+            f"amount must be nonzero and within ±{AFFINITY_AUTO_MAX_AMOUNT}")
+    reason = body.get("reason", "")
+    if reason is None:
+        reason = ""
+    if not isinstance(reason, str):
+        raise ValueError("reason must be a string")
+    reason = reason.strip()
+    if len(reason) > AFFINITY_AUTO_REASON_MAX_CHARS:
+        raise ValueError("reason is too long")
+    return {"user_id": int(user_id), "amount": amount, "reason": reason}
 
 
 def kyote_attachment_payload(index: int, *, filename: str, url: str, size: int,
@@ -1118,6 +1156,8 @@ class RelayBridge(commands.Cog):
             app.router.add_post("/relay/silent", self._handle_silent)
             app.router.add_post("/relay/release", self._handle_release)
             app.router.add_post("/relay/ops", self._handle_ops)
+            app.router.add_post("/relay/affinity-adjust",
+                                self._handle_affinity_adjust)
             app.router.add_post("/relay/quiz/register", self._handle_quiz_register)
             app.router.add_post("/tts/enqueue", self._handle_tts_enqueue)
         if self.tts_key:
@@ -1407,6 +1447,52 @@ class RelayBridge(commands.Cog):
         if ops_cog is None:
             raise OpsError(503, {"error": "chat operations are unavailable"})
         return await ops_cog.run_relay_operations(message, operations)
+
+    async def _find_guild_member(self, user_id: int):
+        """Botが参加するサーバーのメンバーを探す（キャッシュ→取得の順）。"""
+        for guild in self.bot.guilds:
+            member = guild.get_member(user_id)
+            if member is not None:
+                return member
+        for guild in self.bot.guilds:
+            try:
+                return await guild.fetch_member(user_id)
+            except discord.HTTPException:
+                continue
+        return None
+
+    async def _handle_affinity_adjust(self, request: web.Request) -> web.Response:
+        """連携先の判断による好感度の自発的な増減（投稿はしない）。"""
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        try:
+            parsed = parse_affinity_adjust_payload(body)
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=400)
+        member = await self._find_guild_member(parsed["user_id"])
+        if member is None:
+            return web.json_response({"error": "user not found"}, status=404)
+        if getattr(member, "bot", False):
+            return web.json_response(
+                {"error": "bots are not eligible"}, status=400)
+        affinity = self.bot.get_cog("Affinity")
+        if affinity is None:
+            return web.json_response(
+                {"error": "affinity is unavailable"}, status=503)
+        try:
+            before, after = affinity.adjust_by_relay(
+                parsed["user_id"], parsed["amount"], parsed["reason"],
+                datetime.now(JST))
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=400)
+        return web.json_response({
+            "ok": True,
+            "user_id": str(parsed["user_id"]),
+            "amount": parsed["amount"],
+            "before": before,
+            "after": after,
+        })
 
     async def _handle_quiz_register(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
