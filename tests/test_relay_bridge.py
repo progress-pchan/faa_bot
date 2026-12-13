@@ -10,7 +10,10 @@ from unittest.mock import AsyncMock, patch
 
 from cogs import ai_reply as ar
 from cogs.ai_reply import AIReply
-from cogs.relay_bridge import (APPROVAL_ADMIN_ID, OpsError, RelayBridge,
+from cogs import affinity as affinity_module
+from cogs.affinity import Affinity
+from cogs.relay_bridge import (AFFINITY_AUTO_MAX_AMOUNT, APPROVAL_ADMIN_ID,
+                               OpsError, RelayBridge,
                                RelayQueue, RelayService,
                                approval_decision_content,
                                approval_decision_payload,
@@ -20,6 +23,7 @@ from cogs.relay_bridge import (APPROVAL_ADMIN_ID, OpsError, RelayBridge,
                                kyote_create_content, kyote_create_payload,
                                kyote_image_attachment_payload,
                                kyote_decision_content, kyote_decision_payload,
+                               parse_affinity_adjust_payload,
                                parse_approval_button_custom_id,
                                parse_kyote_button_custom_id)
 
@@ -936,6 +940,72 @@ class ApprovalButtonListenerTests(unittest.IsolatedAsyncioTestCase):
         interaction.response.send_message.assert_not_awaited()
         interaction.response.edit_message.assert_not_awaited()
         self.assertFalse(self.cog.queue.has_pending())
+
+
+class AffinityAdjustPayloadTests(unittest.TestCase):
+    def test_valid_payload(self):
+        parsed = parse_affinity_adjust_payload(
+            {"user_id": "123", "amount": 10, "reason": " 進捗が良い "})
+        self.assertEqual(parsed, {"user_id": 123, "amount": 10,
+                                  "reason": "進捗が良い"})
+
+    def test_reason_is_optional(self):
+        parsed = parse_affinity_adjust_payload({"user_id": 123, "amount": -5})
+        self.assertEqual(parsed["reason"], "")
+
+    def test_amount_bounds(self):
+        for amount in (AFFINITY_AUTO_MAX_AMOUNT, -AFFINITY_AUTO_MAX_AMOUNT):
+            parsed = parse_affinity_adjust_payload(
+                {"user_id": "1", "amount": amount})
+            self.assertEqual(parsed["amount"], amount)
+        for amount in (0, AFFINITY_AUTO_MAX_AMOUNT + 1,
+                       -AFFINITY_AUTO_MAX_AMOUNT - 1, True, "10", 1.5, None):
+            with self.assertRaises(ValueError):
+                parse_affinity_adjust_payload({"user_id": "1", "amount": amount})
+
+    def test_user_id_required(self):
+        for body in ({}, {"amount": 5}, {"user_id": "", "amount": 5},
+                     {"user_id": "abc", "amount": 5},
+                     {"user_id": True, "amount": 5}, None, []):
+            with self.assertRaises(ValueError):
+                parse_affinity_adjust_payload(body)
+
+    def test_reason_too_long(self):
+        with self.assertRaises(ValueError):
+            parse_affinity_adjust_payload(
+                {"user_id": "1", "amount": 5, "reason": "あ" * 201})
+
+
+class AdjustByRelayTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        db_path = str(Path(self.tmp.name) / "affinity.db")
+        patcher = patch.object(affinity_module, "DB_PATH", db_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cog = Affinity(SimpleNamespace())
+        self.addCleanup(self.cog.db.close)
+        self.addCleanup(self.tmp.cleanup)
+        self.now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+
+    def test_adjust_records_history(self):
+        before, after = self.cog.adjust_by_relay(42, 10, "進捗が良い", self.now)
+        self.assertEqual((before, after), (0, 10))
+        before, after = self.cog.adjust_by_relay(42, -5, "荒らし気味", self.now)
+        self.assertEqual((before, after), (10, 5))
+        rows = self.cog.db.execute(
+            "SELECT delta, reason, note FROM affinity_log ORDER BY id").fetchall()
+        self.assertEqual([row["delta"] for row in rows], [10, -5])
+        self.assertTrue(all(row["reason"] == "relay_auto" for row in rows))
+        self.assertEqual(json.loads(rows[0]["note"])["reason"], "進捗が良い")
+
+    def test_adjust_rejects_out_of_range(self):
+        for amount in (0, 21, -21):
+            with self.assertRaises(ValueError):
+                self.cog.adjust_by_relay(42, amount, "理由", self.now)
+        row = self.cog.db.execute(
+            "SELECT COUNT(*) AS n FROM affinity_log").fetchone()
+        self.assertEqual(row["n"], 0)
 
 
 if __name__ == "__main__":
