@@ -186,9 +186,9 @@ class FormatTests(unittest.TestCase):
 
     def test_bot_term(self):
         text = format_bot_term("うみ", "海", "地理", "み")
-        self.assertEqual(text, "🤖 ぼくの番：うみ → 海（地理・文系）\n次は「み」からどうぞ")
+        self.assertEqual(text, "## 海\n科目：地理（文系）\n\n# 次は「み」から")
         idle = format_bot_term("うみ", "海", "地理", "み", idle=True)
-        self.assertTrue(idle.startswith("🤖 30分止まったので、ぼくが出します\n"))
+        self.assertEqual(idle, "## 海\n科目：地理（文系）\n\n# 次は「み」から")
 
 
 class StoreTests(unittest.TestCase):
@@ -415,7 +415,7 @@ class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
         channel._anchor.delete.assert_awaited_once()
         # 整えたBotの用語だけが投稿され、重複チェックにも記録される
         sent = [c.args[0] for c in channel.send.await_args_list]
-        self.assertTrue(any("🤖 ぼくの番：うみ → 海（地理・文系）" in s for s in sent))
+        self.assertTrue(any("## 海\n科目：地理（文系）" in s for s in sent))
         self.assertTrue(self.cog.store.is_duplicate("うみ"))
         self.cog._groq_json.assert_not_awaited()
 
