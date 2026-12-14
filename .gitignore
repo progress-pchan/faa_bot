@@ -25,3 +25,5 @@ emoji_map.json
 
 *.part
 .pytest_cache/
+shiritori_state.json
+shiritori_state_backup.json
