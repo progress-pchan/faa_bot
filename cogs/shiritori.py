@@ -251,7 +251,11 @@ def format_bot_term(kana: str, kanji: str, subject: str, next_kana: str,
                     *, idle: bool = False) -> str:
     """Botの用語。用語は知人Museが送るので、判定だけをユーザー回答と
     同じ文章で行う。見出しは付けない。"""
-    return format_judged(kanji, subject, next_kana)
+    normalized = normalize_term(kana)
+    ended_with_n = normalized.endswith("ん") and len(normalized) >= 2
+    return format_judged(
+        kanji, subject, next_kana, ended_with_n=ended_with_n,
+        prev_kana=normalized[-2] if ended_with_n else "")
 
 
 SURVEY_TEXT = ("こんにちは！\n"
@@ -531,6 +535,16 @@ class Shiritori(commands.Cog):
                     if result_id:
                         try:
                             raw = await channel.fetch_message(int(result_id))
+                        except (ValueError, discord.HTTPException):
+                            raw = None
+                    if raw is not None and is_kana_only(
+                            (raw.content or "").strip()):
+                        # 素のひらがなでの返信：消さずに残し、on_messageの
+                        # 自分投稿の判定に任せる。目印だけ消して終わる。
+                        await self._delete_quietly(anchor)
+                        return
+                    if raw is not None:
+                        try:
                             term = validate_bot_term(
                                 parse_bot_turn_reply(raw.content),
                                 start_kana, self.store)
@@ -543,9 +557,10 @@ class Shiritori(commands.Cog):
                     if term is not None:
                         next_kana = effective_last_kana(term["kana"])
                         try:
-                            await channel.send(format_bot_term(
+                            sent = await channel.send(format_bot_term(
                                 term["kana"], term["kanji"], term["subject"],
                                 next_kana, idle=idle))
+                            await self._react(sent, "✅")
                         except discord.HTTPException:
                             return
                         self.store.record_word(
@@ -611,14 +626,25 @@ class Shiritori(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.guild is None or message.author.bot:
+        if message.guild is None:
             return
         if message.channel.id != CHANNEL_ID:
+            return
+        # 自分（Bot）名義でかなだけの用語が投稿された場合も、ユーザーの
+        # 回答と同じく漢字化・科目判定して記録する（手動投稿分も含む）。
+        # 判定結果・エラー・考え中表示・ルール文など、かなだけではない
+        # 自分の投稿は対象外なので、判定の返信でループすることはない。
+        # 他のBotの投稿は従来どおり無視する。
+        is_self = (self.bot.user is not None
+                   and message.author.id == self.bot.user.id)
+        if message.author.bot and not is_self:
             return
         if message.content.startswith("!"):
             return  # Botコマンドはしりとりの回答ではない
         text = (message.content or "").strip()
         if not text:
+            return
+        if is_self and not is_kana_only(text):
             return
 
         # ひらがな／カタカナ以外はエラー
@@ -667,7 +693,13 @@ class Shiritori(commands.Cog):
                               prev_kana=normalize_term(text)[-2] if ended_with_n else ""),
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none())
-        self.store.record_word(text, kanji, subject, message.author.id)
+        self.store.record_word(text, kanji, subject, message.author.id,
+                               by_bot=is_self)
+        if is_self:
+            # Bot自身の用語にはアンケートも気まぐれ参加の抽選もしない。
+            # by_bot=True で記録されるため、21時の好感度判定の
+            # daily 記録にも入らない。
+            return
 
         # 初回回答のユーザーに文系／理系アンケートをDMで送る。
         # DMが送れたときだけ送信済みにする（送れなければ次回また試す）。
