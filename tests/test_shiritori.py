@@ -190,6 +190,11 @@ class FormatTests(unittest.TestCase):
         idle = format_bot_term("うみ", "海", "地理", "み", idle=True)
         self.assertEqual(idle, "## 海\n科目：地理（文系）\n\n# 次は「み」から")
 
+    def test_bot_term_with_n(self):
+        text = format_bot_term("やまん", "山", "地理", "ま")
+        self.assertIn("1つ前の「ま」から続けます", text)
+        self.assertIn('# 次は「ま」から', text)
+
 
 class StoreTests(unittest.TestCase):
     def setUp(self):
@@ -328,6 +333,39 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         msg.reply.assert_not_awaited()
         msg.add_reaction.assert_not_awaited()
 
+    async def test_own_bot_kana_term_is_judged_and_recorded(self):
+        # Bot名義でかなだけの用語が投稿されたら判定・記録する。
+        # fake_bot() の user.id は 1。
+        msg = fake_message("さんすう", author_id=1)
+        msg.author.bot = True
+        await self.cog.on_message(msg)
+        msg.add_reaction.assert_awaited_with("✅")
+        self.assertIn("## 算数", msg.reply.await_args.args[0])
+        self.assertIn('# 次は「う」から', msg.reply.await_args.args[0])
+        self.assertTrue(self.cog.store.is_duplicate("さんすう"))
+        self.assertTrue(self.cog.store.data["last_by_bot"])
+        # 好感度判定用の daily 記録とアンケートDMには入れない
+        self.assertEqual(self.cog.store.daily_summary(), {})
+        msg.author.send.assert_not_awaited()
+        self.cog._request_bot_term.assert_not_awaited()
+
+    async def test_own_bot_judgement_post_is_ignored(self):
+        # 判定結果など、かなだけではない自分の投稿ではループしない
+        msg = fake_message("## 算数\n科目：数学（理系）\n\n# 次は「う」から",
+                           author_id=1)
+        msg.author.bot = True
+        await self.cog.on_message(msg)
+        msg.reply.assert_not_awaited()
+        msg.add_reaction.assert_not_awaited()
+        self.cog._groq_json.assert_not_awaited()
+
+    async def test_other_bot_ignored(self):
+        msg = fake_message("さんすう", author_id=999)
+        msg.author.bot = True
+        await self.cog.on_message(msg)
+        msg.reply.assert_not_awaited()
+        msg.add_reaction.assert_not_awaited()
+
 
 def fake_relay(queue_get_return=None, enabled=True, enqueue_ok=True):
     """RelayBridgeのふりをするFake。queue.get の返りを差し替えられる。"""
@@ -340,7 +378,8 @@ def fake_relay(queue_get_return=None, enabled=True, enqueue_ok=True):
 
 
 def fake_channel():
-    anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None))
+    anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None),
+                             add_reaction=AsyncMock(return_value=None))
     channel = SimpleNamespace(
         id=1582034092491284511,
         send=AsyncMock(return_value=anchor),
@@ -416,8 +455,28 @@ class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
         # 整えたBotの用語だけが投稿され、重複チェックにも記録される
         sent = [c.args[0] for c in channel.send.await_args_list]
         self.assertTrue(any("## 海\n科目：地理（文系）" in s for s in sent))
+        # Botの投稿にも ✅ が付く
+        channel._anchor.add_reaction.assert_awaited_once_with("✅")
         self.assertTrue(self.cog.store.is_duplicate("うみ"))
         self.cog._groq_json.assert_not_awaited()
+
+    async def test_plain_kana_reply_left_for_self_judgement(self):
+        # 素のひらがなでの返信は消さずに残し、on_messageの判定に任せる
+        channel = fake_channel()
+        raw = SimpleNamespace(
+            id=888, content="うみ",
+            delete=AsyncMock(return_value=None))
+        channel.fetch_message = AsyncMock(return_value=raw)
+        self.relay.queue.get = AsyncMock(return_value={
+            "state": "done", "silent": False, "result_message_id": "888"})
+        await self.cog._request_bot_term(channel, "う", idle=False)
+        await self._await_bot_turn_task()
+        raw.delete.assert_not_awaited()
+        channel._anchor.delete.assert_awaited_once()
+        # 判定文の投稿はしない（on_messageが判定する）
+        sent = [c.args[0] for c in channel.send.await_args_list]
+        self.assertFalse(any("## 海" in s for s in sent))
+        self.assertFalse(self.cog.store.is_duplicate("うみ"))
 
     async def test_invalid_reply_stays_silent(self):
         channel = fake_channel()
