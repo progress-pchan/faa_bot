@@ -249,11 +249,9 @@ def format_not_kana() -> str:
 
 def format_bot_term(kana: str, kanji: str, subject: str, next_kana: str,
                     *, idle: bool = False) -> str:
-    field = field_of(subject) or ""
-    label = f"{subject}" + (f"・{field}" if field else "")
-    head = "🤖 30分止まったので、ぼくが出します\n" if idle else "🤖 ぼくの番："
-    return (f"{head}{kana} → {kanji}（{label}）\n"
-            f"次は「{next_kana}」からどうぞ")
+    """Botの用語。用語は知人Museが送るので、判定だけをユーザー回答と
+    同じ文章で行う。見出しは付けない。"""
+    return format_judged(kanji, subject, next_kana)
 
 
 SURVEY_TEXT = ("こんにちは！\n"
