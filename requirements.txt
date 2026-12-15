@@ -4,3 +4,4 @@ tzdata
 pymupdf<2
 pillow
 pykakasi>=2.2
+e2k>=0.8

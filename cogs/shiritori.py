@@ -162,6 +162,58 @@ def _get_kakasi():
     return _kakasi
 
 
+_e2k = None
+_e2k_failed = False
+
+
+def _get_e2k():
+    """e2kの変換器（C2K, NGram）を遅延初期化して返す。使えなければ (None, None)。
+
+    モデルの読み込みは初回だけ。インポートや初期化に失敗したら以後は試さない。
+    """
+    global _e2k, _e2k_failed
+    if _e2k is None and not _e2k_failed:
+        try:
+            from e2k import C2K, NGram
+            _e2k = (C2K(), NGram())
+        except Exception:
+            _e2k_failed = True
+    return _e2k if _e2k is not None else (None, None)
+
+
+# アルファベットの読み（略語を1文字ずつ読む用）。DNA -> でぃーえぬえー。
+LETTER_READING = {
+    "A": "えー", "B": "びー", "C": "しー", "D": "でぃー", "E": "いー",
+    "F": "えふ", "G": "じー", "H": "えいち", "I": "あい", "J": "じぇー",
+    "K": "けー", "L": "える", "M": "えむ", "N": "えぬ", "O": "おー",
+    "P": "ぴー", "Q": "きゅー", "R": "あーる", "S": "えす", "T": "てぃー",
+    "U": "ゆー", "V": "ぶい", "W": "だぶりゅー", "X": "えっくす",
+    "Y": "わい", "Z": "ぜっと",
+}
+
+
+def english_reading(term: str) -> str:
+    """e2kで英語をひらがな読みに直す。読めなければ "" を返す。
+
+    英字だけの用語が対象。略語（NGramがカタカナ化に不向きと判定）は
+    1文字ずつ読む（DNA -> でぃーえぬえー）。それ以外はC2Kでカタカナ化
+    してひらがなにする。結果がかなだけのときだけ採用する。
+    """
+    if not term or not re.fullmatch(r"[A-Za-z]+", term):
+        return ""
+    try:
+        c2k, ngram = _get_e2k()
+        if c2k is None:
+            return ""
+        if ngram is not None and not ngram(term):
+            return "".join(LETTER_READING[ch] for ch in term.upper())
+        kata = c2k(term)
+    except Exception:
+        return ""
+    hira = normalize_term(kata)
+    return hira if hira and is_kana_only(hira) else ""
+
+
 def dictionary_reading(term: str) -> str:
     """pykakasiで用語をひらがなに直す。読めなければ "" を返す。
 
@@ -616,11 +668,15 @@ class Shiritori(commands.Cog):
         """用語のひらがな読みを決める。読めなければ "" を返す。
 
         かな入力ならそのまま。漢字・カタカナは辞書（pykakasi）を先に試し、
-        辞書で読めたらGroqは呼ばない。辞書で読めない英語などだけGroqに回す。
+        辞書で読めたらGroqは呼ばない。辞書で読めない英語はe2kで読み、
+        e2kでも読めないものだけGroqに回す。
         """
         if is_kana_only(text):
             return normalize_term(text)
         reading = dictionary_reading(text)
+        if reading:
+            return reading
+        reading = english_reading(text)
         if reading:
             return reading
         data = await self._groq_json(build_reading_prompt(text),
@@ -994,14 +1050,14 @@ class Shiritori(commands.Cog):
     async def _handle_self_term(self, message: discord.Message, text: str):
         """Bot自身の用語（ひらがな・漢字・英語）の受付。
 
-        ユーザー回答と同じ流れ。読みは辞書（pykakasi）を先に試し、
-        辞書で読めない英語などだけGroqで読む。
+        ユーザー回答と同じ流れ。読みは辞書（pykakasi）を先に試し、辞書で読めない英語はe2kで読み、
+        e2kでも読めないものだけGroqで読む。
         読みで末尾・重複をチェックし、通れば仮に記録して判定を
         待たずにしりとりを続ける。科目判定は連携先Claudeにリレーで
         依頼し、結果が出たら目印を編集する。判定でダメでも減点は
         しない（Botに好感度はない）。アンケートはしない。
         """
-        # 読みを決める（かな入力はそのまま、漢字は辞書、英語などはGroq）
+        # 読みを決める（かな入力はそのまま、漢字は辞書、英語はe2k、残りはGroq）
         reading = await self._resolve_reading(text)
         if not reading:
             await self._react(message, "❌")
@@ -1057,12 +1113,12 @@ class Shiritori(commands.Cog):
     async def _handle_user_answer(self, message: discord.Message, text: str):
         """ユーザー回答の受付（v0.3）。
 
-        Groqは読みをひらがなに直すだけ。辞書（pykakasi）で読めた漢字は
-        Groqを呼ばない。読みで末尾・重複をチェックし、
+        Groqは読みをひらがなに直すだけ。辞書（pykakasi）で読めた漢字と
+        e2kで読めた英語はGroqを呼ばない。読みで末尾・重複をチェックし、
         通れば仮に記録して判定を待たずにしりとりを続ける。科目判定は
         連携先Claudeにリレーで依頼し、結果が出たら目印を編集する。
         """
-        # 読みを決める（かな入力はそのまま、漢字は辞書、英語などはGroq）
+        # 読みを決める（かな入力はそのまま、漢字は辞書、英語はe2k、残りはGroq）
         reading = await self._resolve_reading(text)
         if not reading:
             await self._react(message, "❌")

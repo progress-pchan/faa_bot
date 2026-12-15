@@ -17,7 +17,7 @@ from cogs.shiritori import (BOT_DECIDE_KIND, JUDGE_KIND, Shiritori,
                             ShiritoriStore, build_bot_decide_task_content,
                             build_judge_task_content,
                             build_reading_prompt, dictionary_reading,
-                            effective_last_kana,
+                            effective_last_kana, english_reading,
                             expected_start, field_of, format_duplicate,
                             format_judged, format_judged_with_meaning,
                             format_judging, format_mismatch, format_ng,
@@ -146,6 +146,46 @@ class DictionaryReadingTests(unittest.TestCase):
         with unittest.mock.patch.object(
                 shiritori_mod, "_get_kakasi", return_value=converter):
             self.assertEqual(dictionary_reading("算数"), "")
+
+
+class EnglishReadingTests(unittest.TestCase):
+    """e2kによる英語の読み変換。辞書の次、Groqの前に試す。"""
+
+    def test_common_words(self):
+        self.assertEqual(english_reading("computer"), "こんぴゅーたー")
+        self.assertEqual(english_reading("energy"), "えねるぎー")
+        self.assertEqual(english_reading("photosynthesis"), "ふぉとしんせーしす")
+        self.assertEqual(english_reading("oxygen"), "おきしげん")
+
+    def test_case_insensitive(self):
+        self.assertEqual(english_reading("Computer"), "こんぴゅーたー")
+        self.assertEqual(english_reading("COMPUTER"), "こんぴゅーたー")
+
+    def test_acronym_read_letter_by_letter(self):
+        # 略語はカタカナ化せず1文字ずつ読む
+        self.assertEqual(english_reading("DNA"), "でぃーえぬえー")
+        self.assertEqual(english_reading("AI"), "えーあい")
+        self.assertEqual(english_reading("MVP"), "えむぶいぴー")
+
+    def test_non_english_returns_empty(self):
+        self.assertEqual(english_reading("化学"), "")
+        self.assertEqual(english_reading("コンピューター"), "")
+        self.assertEqual(english_reading("123"), "")
+        self.assertEqual(english_reading("hello-world"), "")
+        self.assertEqual(english_reading(""), "")
+
+    def test_no_converter_returns_empty(self):
+        # e2kが使えない環境では "" を返し、Groqにフォールバックする
+        with unittest.mock.patch.object(
+                shiritori_mod, "_get_e2k", return_value=(None, None)):
+            self.assertEqual(english_reading("computer"), "")
+
+    def test_converter_error_returns_empty(self):
+        c2k = unittest.mock.Mock()
+        c2k.side_effect = RuntimeError("boom")
+        with unittest.mock.patch.object(
+                shiritori_mod, "_get_e2k", return_value=(c2k, None)):
+            self.assertEqual(english_reading("computer"), "")
 
 
 class JudgeTaskTests(unittest.TestCase):
@@ -434,11 +474,23 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
                          format_judging("さんすう", "う"))
 
     async def test_english_input_reading(self):
-        self.cog._groq_json = AsyncMock(return_value={"kana": "えねるぎー"})
+        # 英語はe2kで読めるのでGroqは呼ばない
         msg = fake_message("energy")
         await self.cog.on_message(msg)
+        self.cog._groq_json.assert_not_awaited()
         msg.add_reaction.assert_awaited_with("✅")
         self.assertTrue(self.cog.store.is_duplicate("えねるぎー"))
+
+    async def test_english_input_falls_back_to_groq(self):
+        # e2kで読めない英語はGroqに回す
+        with unittest.mock.patch.object(
+                shiritori_mod, "english_reading", return_value=""):
+            self.cog._groq_json = AsyncMock(return_value={"kana": "えねるぎー"})
+            msg = fake_message("energy")
+            await self.cog.on_message(msg)
+            self.assertEqual(self.cog._groq_json.await_count, 1)
+            msg.add_reaction.assert_awaited_with("✅")
+            self.assertTrue(self.cog.store.is_duplicate("えねるぎー"))
 
     async def test_kanji_answer_uses_dictionary_not_groq(self):
         # 漢字入力は辞書で読めるのでGroqは呼ばない
@@ -449,13 +501,15 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.cog.store.is_duplicate("さんすう"))
 
     async def test_no_reading_error(self):
-        # 辞書で読めない英語で、Groqも読みを返さなければエラー
-        self.cog._groq_json = AsyncMock(return_value={})
-        msg = fake_message("energy")
-        await self.cog.on_message(msg)
-        msg.add_reaction.assert_awaited_with("❌")
-        self.assertEqual(msg.reply.await_args.args[0], format_no_reading())
-        self.assertFalse(self.cog.store.is_duplicate("えねるぎー"))
+        # 辞書・e2kで読めない英語で、Groqも読みを返さなければエラー
+        with unittest.mock.patch.object(
+                shiritori_mod, "english_reading", return_value=""):
+            self.cog._groq_json = AsyncMock(return_value={})
+            msg = fake_message("energy")
+            await self.cog.on_message(msg)
+            msg.add_reaction.assert_awaited_with("❌")
+            self.assertEqual(msg.reply.await_args.args[0], format_no_reading())
+            self.assertFalse(self.cog.store.is_duplicate("えねるぎー"))
 
     async def test_mismatch_error(self):
         await self.cog.on_message(fake_message("算数"))
@@ -556,29 +610,42 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cog.store.data["words"]["さんすう"]["kanji"], "算数")
         self.assertEqual(self.cog.store.data["words"]["さんすう"]["subject"], "")
 
-    async def test_own_bot_english_term_uses_groq_reading_only(self):
-        # Bot名義で英語の用語が投稿されたら、Groqは読み変換だけに使う
-        # （科目判定はGroqではしない）
-        self.cog._groq_json = AsyncMock(return_value={"kana": "えねるぎー"})
+    async def test_own_bot_english_term_uses_e2k_not_groq(self):
+        # Bot名義の英語の用語はe2kで読む（Groqは呼ばない）
         msg = fake_message("energy", author_id=1)
         msg.author.bot = True
         await self.cog.on_message(msg)
-        self.assertEqual(self.cog._groq_json.await_count, 1)
-        prompt = self.cog._groq_json.await_args.args[0]
-        self.assertIn("読み", prompt)
-        self.assertNotIn("科目", prompt)
+        self.cog._groq_json.assert_not_awaited()
         msg.add_reaction.assert_awaited_with("✅")
         self.assertTrue(self.cog.store.is_duplicate("えねるぎー"))
 
+    async def test_own_bot_english_term_falls_back_to_groq_reading_only(self):
+        # e2kで読めない英語なら、Bot名義でもGroqは読み変換だけに使う
+        # （科目判定はGroqではしない）
+        with unittest.mock.patch.object(
+                shiritori_mod, "english_reading", return_value=""):
+            self.cog._groq_json = AsyncMock(return_value={"kana": "えねるぎー"})
+            msg = fake_message("energy", author_id=1)
+            msg.author.bot = True
+            await self.cog.on_message(msg)
+            self.assertEqual(self.cog._groq_json.await_count, 1)
+            prompt = self.cog._groq_json.await_args.args[0]
+            self.assertIn("読み", prompt)
+            self.assertNotIn("科目", prompt)
+            msg.add_reaction.assert_awaited_with("✅")
+            self.assertTrue(self.cog.store.is_duplicate("えねるぎー"))
+
     async def test_own_bot_kanji_term_no_reading_is_error(self):
-        # 辞書で読めない英語で、Groqも読みを返さなければエラー（判定はしない）
-        self.cog._groq_json = AsyncMock(return_value={})
-        msg = fake_message("energy", author_id=1)
-        msg.author.bot = True
-        await self.cog.on_message(msg)
-        msg.add_reaction.assert_awaited_with("❌")
-        self.assertEqual(msg.reply.await_args.args[0], format_no_reading())
-        self.assertFalse(self.cog.store.is_duplicate("えねるぎー"))
+        # 辞書・e2kで読めない英語で、Groqも読みを返さなければエラー（判定はしない）
+        with unittest.mock.patch.object(
+                shiritori_mod, "english_reading", return_value=""):
+            self.cog._groq_json = AsyncMock(return_value={})
+            msg = fake_message("energy", author_id=1)
+            msg.author.bot = True
+            await self.cog.on_message(msg)
+            msg.add_reaction.assert_awaited_with("❌")
+            self.assertEqual(msg.reply.await_args.args[0], format_no_reading())
+            self.assertFalse(self.cog.store.is_duplicate("えねるぎー"))
 
     async def test_user_answer_never_requests_bot_decide(self):
         # ユーザー回答ではBotの自発投稿は起きない（20%の気まぐれ参加はなし）
