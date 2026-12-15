@@ -16,7 +16,8 @@ from cogs import shiritori as shiritori_mod
 from cogs.shiritori import (BOT_DECIDE_KIND, JUDGE_KIND, Shiritori,
                             ShiritoriStore, build_bot_decide_task_content,
                             build_judge_task_content,
-                            build_reading_prompt, effective_last_kana,
+                            build_reading_prompt, dictionary_reading,
+                            effective_last_kana,
                             expected_start, field_of, format_duplicate,
                             format_judged, format_judged_with_meaning,
                             format_judging, format_mismatch, format_ng,
@@ -97,6 +98,44 @@ class ReadingTests(unittest.TestCase):
         self.assertIn('{"kana": "ひらがなの読み"}', prompt)
         self.assertIn("高校の教科書に出る用語として、最も一般的な読み", prompt)
         self.assertNotIn("科目", prompt)
+
+
+class DictionaryReadingTests(unittest.TestCase):
+    """辞書（pykakasi）による読み変換。Groqより先に試す。"""
+
+    def test_kanji_terms(self):
+        self.assertEqual(dictionary_reading("化学"), "かがく")
+        self.assertEqual(dictionary_reading("生物"), "せいぶつ")
+        self.assertEqual(dictionary_reading("相対性理論"), "そうたいせいりろん")
+        self.assertEqual(dictionary_reading("源氏物語"), "げんじものがたり")
+        self.assertEqual(dictionary_reading("算数"), "さんすう")
+
+    def test_katakana_and_kana(self):
+        self.assertEqual(dictionary_reading("コンピューター"), "こんぴゅーたー")
+        self.assertEqual(dictionary_reading("エネルギー"), "えねるぎー")
+        self.assertEqual(dictionary_reading("さんすう"), "さんすう")
+
+    def test_english_returns_empty(self):
+        # 英語は辞書で読めないので ""。Groqに回す合図になる
+        self.assertEqual(dictionary_reading("computer"), "")
+        self.assertEqual(dictionary_reading("DNA"), "")
+        self.assertEqual(dictionary_reading("energy"), "")
+
+    def test_empty_returns_empty(self):
+        self.assertEqual(dictionary_reading(""), "")
+
+    def test_no_converter_returns_empty(self):
+        # pykakasiが使えない環境では "" を返し、Groqにフォールバックする
+        with unittest.mock.patch.object(
+                shiritori_mod, "_get_kakasi", return_value=None):
+            self.assertEqual(dictionary_reading("算数"), "")
+
+    def test_converter_error_returns_empty(self):
+        converter = unittest.mock.Mock()
+        converter.convert.side_effect = RuntimeError("boom")
+        with unittest.mock.patch.object(
+                shiritori_mod, "_get_kakasi", return_value=converter):
+            self.assertEqual(dictionary_reading("算数"), "")
 
 
 class JudgeTaskTests(unittest.TestCase):
@@ -391,13 +430,22 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         msg.add_reaction.assert_awaited_with("✅")
         self.assertTrue(self.cog.store.is_duplicate("えねるぎー"))
 
-    async def test_no_reading_error(self):
-        self.cog._groq_json = AsyncMock(return_value={})
+    async def test_kanji_answer_uses_dictionary_not_groq(self):
+        # 漢字入力は辞書で読めるのでGroqは呼ばない
         msg = fake_message("算数")
+        await self.cog.on_message(msg)
+        self.cog._groq_json.assert_not_awaited()
+        msg.add_reaction.assert_awaited_with("✅")
+        self.assertTrue(self.cog.store.is_duplicate("さんすう"))
+
+    async def test_no_reading_error(self):
+        # 辞書で読めない英語で、Groqも読みを返さなければエラー
+        self.cog._groq_json = AsyncMock(return_value={})
+        msg = fake_message("energy")
         await self.cog.on_message(msg)
         msg.add_reaction.assert_awaited_with("❌")
         self.assertEqual(msg.reply.await_args.args[0], format_no_reading())
-        self.assertFalse(self.cog.store.is_duplicate("さんすう"))
+        self.assertFalse(self.cog.store.is_duplicate("えねるぎー"))
 
     async def test_mismatch_error(self):
         await self.cog.on_message(fake_message("算数"))
@@ -453,17 +501,12 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         msg.author.send.assert_not_awaited()
         self.cog._request_bot_decide.assert_not_awaited()
 
-    async def test_own_bot_kanji_term_reading_only_with_groq(self):
-        # Bot名義で漢字の用語が投稿されたら、Groqは読み変換だけに使う
-        # （科目判定はGroqではしない）。仮記録して目印を出す
-        self.cog._groq_json = AsyncMock(return_value={"kana": "さんすう"})
+    async def test_own_bot_kanji_term_uses_dictionary(self):
+        # Bot名義で漢字の用語が投稿されたら、辞書で読むのでGroqは呼ばない
         msg = fake_message("算数", author_id=1)
         msg.author.bot = True
         await self.cog.on_message(msg)
-        self.assertEqual(self.cog._groq_json.await_count, 1)
-        prompt = self.cog._groq_json.await_args.args[0]
-        self.assertIn("読み", prompt)
-        self.assertNotIn("科目", prompt)
+        self.cog._groq_json.assert_not_awaited()
         msg.add_reaction.assert_awaited_with("✅")
         self.assertEqual(msg.reply.await_args.args[0],
                          format_judging("算数", "う"))
@@ -472,15 +515,29 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cog.store.data["words"]["さんすう"]["kanji"], "算数")
         self.assertEqual(self.cog.store.data["words"]["さんすう"]["subject"], "")
 
+    async def test_own_bot_english_term_uses_groq_reading_only(self):
+        # Bot名義で英語の用語が投稿されたら、Groqは読み変換だけに使う
+        # （科目判定はGroqではしない）
+        self.cog._groq_json = AsyncMock(return_value={"kana": "えねるぎー"})
+        msg = fake_message("energy", author_id=1)
+        msg.author.bot = True
+        await self.cog.on_message(msg)
+        self.assertEqual(self.cog._groq_json.await_count, 1)
+        prompt = self.cog._groq_json.await_args.args[0]
+        self.assertIn("読み", prompt)
+        self.assertNotIn("科目", prompt)
+        msg.add_reaction.assert_awaited_with("✅")
+        self.assertTrue(self.cog.store.is_duplicate("えねるぎー"))
+
     async def test_own_bot_kanji_term_no_reading_is_error(self):
-        # 漢字の読みが取れなければエラー（判定はしない）
+        # 辞書で読めない英語で、Groqも読みを返さなければエラー（判定はしない）
         self.cog._groq_json = AsyncMock(return_value={})
-        msg = fake_message("算数", author_id=1)
+        msg = fake_message("energy", author_id=1)
         msg.author.bot = True
         await self.cog.on_message(msg)
         msg.add_reaction.assert_awaited_with("❌")
         self.assertEqual(msg.reply.await_args.args[0], format_no_reading())
-        self.assertFalse(self.cog.store.is_duplicate("さんすう"))
+        self.assertFalse(self.cog.store.is_duplicate("えねるぎー"))
 
     async def test_user_answer_never_requests_bot_decide(self):
         # ユーザー回答ではBotの自発投稿は起きない（20%の気まぐれ参加はなし）
