@@ -12,10 +12,15 @@
 - んで終わる語は1つ前の文字から続ける。重複は日付を超えても不可。
   前の語の末尾と合わない・読みが取れない場合はエラー。
 - 通った回答に ✅、エラーに ❌ のリアクションを付ける。
-- ターン制ではない。Botは気まぐれでたまに参加し、30分ほど止まったら
-  用語を出して再開する。Botは連続では出さない。
+- ターン制ではない。Botの自発投稿のタイミングは連携先Claudeが決める。
+  30分ほど止まったらBotが「出すかどうか」をリレーで聞き（kind:
+  shiritori_bot_turn_decide）、出す場合は連携先Claudeが用語を返し、
+  出さない場合は無言。Bot側の気まぐれ参加（20%）はない。
+  決める依頼は前回から30分以上あけて送る。
 - Botの出す用語はGroqではなく連携先Claudeがリレー経由で考える。
   10分返信がなければ出さない（Groqへのフォールバックなし）。
+  Bot自身の投稿はひらがなでも漢字でも判定する（漢字ならGroqが
+  読みを取ってから科目判定する）。
 - 初回回答時にDMでボタン付きアンケート（文系／理系）を送る。
 - 重複チェックはJSONに保存し、バックアップにも保存する。
 - 毎日の好感度判定（21時・知人のMuse）はこのPRの対象外。
@@ -28,7 +33,6 @@ import asyncio
 import json
 import logging
 import os
-import random
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -50,11 +54,12 @@ JUDGE_MAX_RETRIES = 3
 STATE_FILE = Path(__file__).parent.parent / "shiritori_state.json"
 BACKUP_FILE = Path(__file__).parent.parent / "shiritori_state_backup.json"
 
-# Botが気まぐれで参加する確率（ユーザーの回答1件あたり）。30分停止時の
-# 再開出しとは別。連続では出さない。
-BOT_JOIN_CHANCE = 0.2
+# Botの自発投稿のタイミングは連携先Claudeが決める（Bot側の気まぐれ参加なし）。
+# 30分以上止まったら「出すかどうか」を聞く。決める依頼は前回から
+# 30分以上あけて送り、待ち受け中の依頼がある間は送らない。
 IDLE_MINUTES = 30
 IDLE_CHECK_SECONDS = 300
+DECIDE_MIN_INTERVAL_MINUTES = 30
 
 # ユーザー回答の科目判定は連携先Claudeにリレーで依頼する（Groqは使わない）。
 # 返信はJSONのみ。判定が来ないときは何もしない（タイムアウトなし）。
@@ -62,12 +67,13 @@ JUDGE_KIND = "shiritori_judge"
 JUDGE_POLL_SECONDS = 20
 JUDGING_PLACEHOLDER_TEXT = "🤔 判定中…"
 
-# Botの自発的な用語出しは連携先Claudeにリレーで依頼する（Groqは使わない）。
-# 返信はJSONのみ。10分返信がなければ出さない。
-BOT_TURN_KIND = "shiritori_bot_turn"
-BOT_TURN_TIMEOUT_SECONDS = 600
-BOT_TURN_POLL_SECONDS = 20
-BOT_TURN_MAX_USED_TERMS = 200
+# Botの自発投稿は連携先Claudeが決める。Botは「出すかどうか」をリレーで
+# 聞くだけで、用語は連携先Claudeが返す（Groqは使わない）。
+# 返信はひらがなか漢字の用語そのまま。10分返信がなければ出さない。
+BOT_DECIDE_KIND = "shiritori_bot_turn_decide"
+BOT_DECIDE_TIMEOUT_SECONDS = 600
+BOT_DECIDE_POLL_SECONDS = 20
+BOT_DECIDE_MAX_USED_TERMS = 200
 
 # 科目と文理の対応。Groqの判定結果をこの表で文理に分ける。
 SUBJECT_FIELD = {
@@ -245,30 +251,39 @@ def parse_judge_reply(text: str) -> dict:
     return {}
 
 
-def build_bot_turn_task_content(start_kana: str,
-                                used_terms: list[str]) -> str:
-    """連携先ClaudeへのBot用語の依頼文。返信はJSONのみと指定する。"""
-    used = list(used_terms or [])[:BOT_TURN_MAX_USED_TERMS]
+def build_bot_decide_task_content(start_kana: str,
+                                  used_terms: list[str]) -> str:
+    """連携先Claudeへの「Botが今、用語を出すかどうか」の依頼文。
+
+    用語を出す場合はひらがなか漢字の用語そのままを返してもらい、
+    出さない場合は無言でかまわない。JSONは使わない。
+    """
+    used = list(used_terms or [])[:BOT_DECIDE_MAX_USED_TERMS]
     lines = [
-        "分野限定しりとりで、Botの番の用語を1つ考えてください。",
-        f"「{start_kana}」から始まる学校の科目の用語を1つだけ挙げてください。",
+        "分野限定しりとりで、Botが今、用語を出すかどうか決めてください。",
+        "しりとりが30分以上止まっています。",
+        f"出す場合は「{start_kana}」から始まる学校の科目の用語を1つだけ、"
+        "ひらがなか漢字でそのまま返信してください。",
         "科目は次の中から選んでください: 国語・社会・地理・歴史・公民・"
         "数学・理科・物理・化学・生物・地学・英語。",
         "理科か社会にカタカナ用語としてある場合は、その科目を優先してください。",
+        "出さない場合は、無言でかまいません。",
     ]
     if used:
         extra = ""
-        if len(used_terms or []) > BOT_TURN_MAX_USED_TERMS:
-            extra = f"（他 {len(used_terms) - BOT_TURN_MAX_USED_TERMS}件）"
+        if len(used_terms or []) > BOT_DECIDE_MAX_USED_TERMS:
+            extra = f"（他 {len(used_terms) - BOT_DECIDE_MAX_USED_TERMS}件）"
         lines.append(f"次の用語はすでに出ているので使えません: {'、'.join(used)}{extra}")
-    lines.append("返信はJSONのみで、余計な文は書かないでください。")
-    lines.append('返信の形式: {"kana": "ひらがなの用語", "kanji": "漢字", "subject": "科目"}')
-    lines.append("kana はひらがなだけで書いてください。")
     return "\n".join(lines)
 
 
 def parse_bot_turn_reply(text: str) -> dict:
-    """連携先Claudeの返信JSONを {kana, kanji, subject} にする。不正なら空 dict。"""
+    """連携先Claudeの返信JSONを {kana, kanji, subject} にする。不正なら空 dict。
+
+    旧 kind（shiritori_bot_turn）のJSON返信が来た場合の互換用。
+    決める依頼（shiritori_bot_turn_decide）の返信は素の用語のはずだが、
+    JSONで返ってきた場合、ここで用語だけを取り出して投稿し直す。
+    """
     m = re.search(r"\{.*\}", text or "", re.DOTALL)
     if not m:
         return {}
@@ -286,21 +301,23 @@ def parse_bot_turn_reply(text: str) -> dict:
     return {"kana": kana, "kanji": kanji or kana, "subject": subject}
 
 
-def validate_bot_term(term: dict, start_kana: str,
-                      store: "ShiritoriStore") -> dict | None:
-    """連携先Claudeの用語が使えるか確かめる。ダメなら None（黙って出さない）。
+def is_bot_output(text: str) -> bool:
+    """Bot自身の判定文・エラー文・考え中表示など、判定対象外の投稿なら True。
 
-    条件: ひらがなだけ・指定の文字から始まる・重複していない。
-    んで終わる語はそのままでよい（つなぎは1つ前の文字から続けるため）。
+    Botの用語そのもの（ひらがな・漢字・英語）は False。判定文は
+    「## 用語」から始まるか「科目：」を含むので、ここで弾いて
+    自分の出力でループしないようにする。
     """
-    kana = (term or {}).get("kana") or ""
-    if not is_kana_only(kana):
-        return None
-    if normalize_term(kana)[0] != start_kana:
-        return None
-    if store.is_duplicate(kana):
-        return None
-    return term
+    t = (text or "").strip()
+    if not t:
+        return True
+    if t.startswith("##"):
+        return True
+    if "科目：" in t:
+        return True
+    if t.startswith(("❌", "⚠️", "❓", "🤔", "🤖")):
+        return True
+    return False
 
 
 # ---------- メッセージフォーマット（仕様書の文言そのまま） ----------
@@ -363,17 +380,6 @@ def format_mismatch(expected: str) -> str:
 
 def format_not_kana() -> str:
     return "❌ ひらがなかカタカナで送ってください"
-
-
-def format_bot_term(kana: str, kanji: str, subject: str, next_kana: str,
-                    *, idle: bool = False) -> str:
-    """Botの用語。用語は知人Museが送るので、判定だけをユーザー回答と
-    同じ文章で行う。見出しは付けない。"""
-    normalized = normalize_term(kana)
-    ended_with_n = normalized.endswith("ん") and len(normalized) >= 2
-    return format_judged(
-        kanji, subject, next_kana, ended_with_n=ended_with_n,
-        prev_kana=normalized[-2] if ended_with_n else "")
 
 
 SURVEY_TEXT = ("こんにちは！\n"
@@ -545,8 +551,7 @@ class FieldSurveyView(discord.ui.View):
 class Shiritori(commands.Cog):
     """分野限定しりとり。"""
 
-    def __init__(self, bot: commands.Bot, store: ShiritoriStore | None = None,
-                 *, rng: random.Random | None = None):
+    def __init__(self, bot: commands.Bot, store: ShiritoriStore | None = None):
         self.bot = bot
         config = getattr(bot, "config", {}) or {}
         self.api_key = config.get("GROQ_API") or config.get("GROQ_API_KEY") or ""
@@ -555,10 +560,10 @@ class Shiritori(commands.Cog):
         state_path = config.get("SHIRITORI_STATE_PATH") or STATE_FILE
         backup_path = config.get("SHIRITORI_BACKUP_PATH") or BACKUP_FILE
         self.store = store or ShiritoriStore(state_path, backup_path)
-        self._rng = rng or random.Random()
         self._session: aiohttp.ClientSession | None = None
         self._bot_turn_pending = False
         self._bot_turn_task: asyncio.Task | None = None
+        self._last_decide_request: datetime | None = None
         self._judge_tasks: list[asyncio.Task] = []
 
     async def cog_load(self):
@@ -636,28 +641,33 @@ class Shiritori(commands.Cog):
         except Exception:
             pass
 
-    async def _request_bot_term(self, channel, start_kana: str, *, idle: bool):
-        """Botの用語を連携先Claudeにリレーで依頼する。Groqでは考えない。
+    async def _request_bot_decide(self, channel, start_kana: str):
+        """Botが今、用語を出すかどうかを連携先Claudeにリレーで聞く。
 
+        出すかどうかは連携先Claudeが決める（Bot側の気まぐれ参加はない）。
         考え中の目印メッセージを投稿し、それをアンカーにしてタスクを
         キューへ入れる。返信が10分以内に来なければ黙ってやめる
-        （Groqへのフォールバックなし）。待ち受けは _watch_bot_turn が行う。
+        （Groqへのフォールバックなし）。待ち受けは _watch_bot_decide が行う。
+        前回の依頼から30分未満のときと、待ち受け中の依頼があるときは送らない。
         """
         if self._bot_turn_pending:
+            return
+        if self._last_decide_request is not None and (
+                datetime.now(JST) - self._last_decide_request
+                < timedelta(minutes=DECIDE_MIN_INTERVAL_MINUTES)):
             return
         relay = self._relay_cog()
         if relay is None or not relay.enabled:
             return
-        anchor_text = ("🤖 30分止まったので、ぼくが出します（考え中…）" if idle
-                       else "🤔 ぼく、考えるね…")
+        anchor_text = "🤔 しりとりが30分止まってるけど、出すか考え中…"
         try:
             anchor = await channel.send(anchor_text)
         except discord.HTTPException:
             return
         used = list(self.store.data.get("words", {}).keys())
-        content = build_bot_turn_task_content(start_kana, used)
+        content = build_bot_decide_task_content(start_kana, used)
         try:
-            ok = await relay.enqueue_task(anchor, BOT_TURN_KIND, content,
+            ok = await relay.enqueue_task(anchor, BOT_DECIDE_KIND, content,
                                           author="しりとり")
         except Exception:
             LOGGER.exception("しりとりのBot用語の依頼に失敗")
@@ -665,67 +675,67 @@ class Shiritori(commands.Cog):
         if not ok:
             await self._delete_quietly(anchor)
             return
+        self._last_decide_request = datetime.now(JST)
         self._bot_turn_pending = True
         self._bot_turn_task = asyncio.create_task(
-            self._watch_bot_turn(channel, anchor, start_kana, idle=idle))
+            self._watch_bot_decide(channel, anchor, start_kana))
 
-    async def _watch_bot_turn(self, channel, anchor, start_kana: str,
-                              *, idle: bool):
-        """連携先ClaudeのBot用語の返信を待つ（message_rank._watch_final と同じ形）。
+    async def _watch_bot_decide(self, channel, anchor, start_kana: str):
+        """連携先Claudeの「出すかどうか」の返信を待つ。
 
-        返信は /relay/reply でアンカーへの返信としてそのまま投稿される
-        ため、内容を確かめてから生の返信と目印を消し、使える場合だけ
-        整えたBotの用語を投稿する。無言・タイムアウト・不正な返信の
-        ときは黙ってやめる（Groqでは考えない）。
+        返信は /relay/reply でアンカーへの返信としてそのまま投稿される。
+        素の用語（ひらがな・漢字・英語）なら消さずに残し、on_messageの
+        自分投稿の判定に任せる。目印だけ消して終わる。
+        JSONで返ってきた場合は、用語だけを取り出してBotの用語として
+        新たに投稿し直す（旧 kind の返信形式への互換。判定文を直接
+        投稿するのではなく、on_messageの判定を通すため）。JSONから
+        用語が取れなければ、黙ってやめる。
+        無言・タイムアウト・不正な返信のときは黙ってやめる
+        （Groqでは考えない）。
         """
         relay = self._relay_cog()
         try:
             waited = 0
             silent = False
-            while waited < BOT_TURN_TIMEOUT_SECONDS:
-                await asyncio.sleep(BOT_TURN_POLL_SECONDS)
-                waited += BOT_TURN_POLL_SECONDS
+            while waited < BOT_DECIDE_TIMEOUT_SECONDS:
+                await asyncio.sleep(BOT_DECIDE_POLL_SECONDS)
+                waited += BOT_DECIDE_POLL_SECONDS
                 item = await relay.queue.get(str(anchor.id)) if relay else None
                 if item is not None and item.get("state") == "done" \
                         and not item.get("silent"):
                     raw = None
-                    term = None
                     result_id = item.get("result_message_id")
                     if result_id:
                         try:
                             raw = await channel.fetch_message(int(result_id))
                         except (ValueError, discord.HTTPException):
                             raw = None
-                    if raw is not None and is_kana_only(
-                            (raw.content or "").strip()):
-                        # 素のひらがなでの返信：消さずに残し、on_messageの
-                        # 自分投稿の判定に任せる。目印だけ消して終わる。
+                    if raw is None:
                         await self._delete_quietly(anchor)
                         return
-                    if raw is not None:
-                        try:
-                            term = validate_bot_term(
-                                parse_bot_turn_reply(raw.content),
-                                start_kana, self.store)
-                        except (ValueError, discord.HTTPException):
-                            term = None
-                    # 生の返信（JSON）はチャンネルに残さない
-                    if raw is not None:
+                    raw_text = (raw.content or "").strip()
+                    if is_bot_output(raw_text):
+                        # Botの出力に似た返信（判定文など）は用語ではない
                         await self._delete_quietly(raw)
-                    await self._delete_quietly(anchor)
-                    if term is not None:
-                        next_kana = effective_last_kana(term["kana"])
+                        await self._delete_quietly(anchor)
+                        return
+                    term = parse_bot_turn_reply(raw_text)
+                    if term:
+                        # JSON返信：用語だけをBotの用語として投稿し直す
+                        await self._delete_quietly(raw)
                         try:
-                            sent = await channel.send(format_bot_term(
-                                term["kana"], term["kanji"], term["subject"],
-                                next_kana, idle=idle))
-                            await self._react(sent, "✅")
+                            await channel.send(term["kana"])
                         except discord.HTTPException:
-                            return
-                        self.store.record_word(
-                            term["kana"], term["kanji"], term["subject"],
-                            self.bot.user.id if self.bot.user else 0,
-                            by_bot=True)
+                            pass
+                        await self._delete_quietly(anchor)
+                        return
+                    if "{" in raw_text:
+                        # JSONの形だが用語が取れない返信は用語ではない
+                        await self._delete_quietly(raw)
+                        await self._delete_quietly(anchor)
+                        return
+                    # 素の用語：消さずに残し、on_messageの判定に任せる
+                    await self._delete_quietly(anchor)
                     return
                 if item is not None and item.get("silent"):
                     silent = True
@@ -851,7 +861,7 @@ class Shiritori(commands.Cog):
             return
         start = expected_start(self.store.data.get("last_term"))
         if start:
-            await self._request_bot_term(channel, start, idle=True)
+            await self._request_bot_decide(channel, start)
 
     @_idle_loop.before_loop
     async def _before_idle_loop(self):
@@ -881,10 +891,10 @@ class Shiritori(commands.Cog):
             return
         if message.channel.id != CHANNEL_ID:
             return
-        # 自分（Bot）名義でかなだけの用語が投稿された場合も、ユーザーの
-        # 回答と同じく漢字化・科目判定して記録する（手動投稿分も含む）。
-        # 判定結果・エラー・考え中表示・ルール文など、かなだけではない
-        # 自分の投稿は対象外なので、判定の返信でループすることはない。
+        # 自分（Bot）名義の用語が投稿された場合も、ユーザーの回答と
+        # 同じく読みを決め、漢字化・科目判定して記録する（手動投稿分も含む）。
+        # 判定結果・エラー・考え中表示など、Botの出力そのものは対象外なので、
+        # 判定の返信でループすることはない。
         # 他のBotの投稿は従来どおり無視する。
         is_self = (self.bot.user is not None
                    and message.author.id == self.bot.user.id)
@@ -898,7 +908,7 @@ class Shiritori(commands.Cog):
         # ハイフン・ハッシュを含む回答は回答として見なさず無視する
         if any(c in text for c in ("-", "#", "－", "＃")):
             return
-        if is_self and not is_kana_only(text):
+        if is_self and is_bot_output(text):
             return
         if is_self:
             await self._handle_self_term(message, text)
@@ -906,51 +916,64 @@ class Shiritori(commands.Cog):
             await self._handle_user_answer(message, text)
 
     async def _handle_self_term(self, message: discord.Message, text: str):
-        """Bot自身のかな用語（気まぐれ参加・手動投稿分）の判定。
+        """Bot自身の用語（ひらがな・漢字・英語）の判定。
 
-        v0.3でもここだけは従来通りGroqで漢字化・科目判定する。
-        判定・記録したら終わり（アンケートも気まぐれ参加の抽選もしない）。
+        漢字・英語ならGroqで読みを取ってから、従来通りGroqで漢字化・
+        科目判定する。判定・記録したら終わり（アンケートも依頼もしない）。
         """
+        # 読みを決める（かな入力ならそのまま、漢字・英語ならGroqで読む）
+        if is_kana_only(text):
+            reading = normalize_term(text)
+        else:
+            data = await self._groq_json(build_reading_prompt(text),
+                                         parser=parse_reading_response)
+            reading = (data.get("kana") or "").strip()
+            if not is_kana_only(reading):
+                await self._react(message, "❌")
+                await message.reply(format_no_reading(), mention_author=False,
+                                    allowed_mentions=discord.AllowedMentions.none())
+                return
+
         # 前の語の末尾と合わなければエラー
         expected = expected_start(self.store.data.get("last_term"))
-        if expected is not None and normalize_term(text)[0] != expected:
+        if expected is not None and normalize_term(reading)[0] != expected:
             await self._react(message, "❌")
             await message.reply(format_mismatch(expected), mention_author=False,
                                 allowed_mentions=discord.AllowedMentions.none())
             return
 
         # 重複はエラー
-        if self.store.is_duplicate(text):
+        if self.store.is_duplicate(reading):
             await self._react(message, "❌")
             await message.reply(
-                format_duplicate(self.store.first_date(text),
+                format_duplicate(self.store.first_date(reading),
                                  expected_start(self.store.data.get("last_term")) or ""),
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none())
             return
 
         # Groqで漢字変換＋科目判定
-        judged = await self._groq_json(build_judge_prompt(text))
+        judged = await self._groq_json(build_judge_prompt(reading))
         kanji = judged.get("kanji") or text
         subject = judged.get("subject") or ""
         subjects = judged.get("subjects") or []
-        next_kana = effective_last_kana(text)
-        ended_with_n = normalize_term(text).endswith("ん")
+        next_kana = effective_last_kana(reading)
+        ended_with_n = normalize_term(reading).endswith("ん")
 
         await self._react(message, "✅")
         if not subject:
             # 判定失敗：可能性のある科目を複数挙げる
-            await message.reply(format_unknown(text, kanji, subjects),
+            await message.reply(format_unknown(reading, kanji, subjects),
                                 mention_author=False,
                                 allowed_mentions=discord.AllowedMentions.none())
         else:
             await message.reply(
                 format_judged(kanji, subject, next_kana,
                               ended_with_n=ended_with_n,
-                              prev_kana=normalize_term(text)[-2] if ended_with_n else ""),
+                              prev_kana=normalize_term(reading)[-2] if ended_with_n else ""),
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none())
-        self.store.record_word(text, kanji, subject, message.author.id,
+        self.store.record_word(reading, kanji, subject, message.author.id,
                                by_bot=True)
 
     async def _handle_user_answer(self, message: discord.Message, text: str):
@@ -1018,12 +1041,6 @@ class Shiritori(commands.Cog):
                 self.store.data["users"].setdefault(
                     str(message.author.id), {})["surveyed"] = True
                 self.store.save()
-
-        # Botは気まぐれでたまに参加する（連続では出さない）。
-        # 用語は連携先Claudeにリレーで依頼する（Groqでは考えない）。
-        if (not self.store.data.get("last_by_bot")
-                and self._rng.random() < BOT_JOIN_CHANCE):
-            await self._request_bot_term(message.channel, next_kana, idle=False)
 
 
 async def setup(bot: commands.Bot):
