@@ -786,6 +786,10 @@ class Shiritori(commands.Cog):
         ng なら目印を消し、❌ のメッセージを新たに送って21時の減点に記録する。
         判定が来ないときは何もしない（タイムアウト・Groqへの代替なし）。
         無言・不正な返信のときも何もしない（目印はそのまま残る）。
+
+        判定JSONは /relay/result で項目に保存された result を直接読む
+        （チャンネルに投稿されない）。result が無く result_message_id が
+        ある場合は、従来通り投稿を読み取って削除する（移行期互換）。
         """
         relay = self._relay_cog()
         if relay is None:
@@ -802,16 +806,23 @@ class Shiritori(commands.Cog):
                     return  # 無言＝判定なし。何もしない
                 if item.get("state") != "done":
                     continue
-                result_id = item.get("result_message_id")
-                if not result_id:
-                    return
-                try:
-                    raw = await channel.fetch_message(int(result_id))
-                except (ValueError, discord.HTTPException):
-                    return
-                judged = parse_judge_reply(raw.content)
-                # 生の返信（JSON）はチャンネルに残さない
-                await self._delete_quietly(raw)
+                result = item.get("result")
+                if result is not None:
+                    # /relay/result 経由。チャンネルには投稿されていない
+                    judged = parse_judge_reply(
+                        result if isinstance(result, str)
+                        else json.dumps(result, ensure_ascii=False))
+                else:
+                    result_id = item.get("result_message_id")
+                    if not result_id:
+                        return
+                    try:
+                        raw = await channel.fetch_message(int(result_id))
+                    except (ValueError, discord.HTTPException):
+                        return
+                    judged = parse_judge_reply(raw.content)
+                    # 生の返信（JSON）はチャンネルに残さない
+                    await self._delete_quietly(raw)
                 if not judged:
                     return  # 不正な返信は何もしない
                 if judged["verdict"] == "ok":
