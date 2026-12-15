@@ -4,7 +4,7 @@ import json
 import sys
 import unittest
 import unittest.mock
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,18 +13,17 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cogs import shiritori as shiritori_mod
-from cogs.shiritori import (BOT_TURN_KIND, JUDGE_KIND, Shiritori,
-                            ShiritoriStore, build_bot_turn_task_content,
+from cogs.shiritori import (BOT_DECIDE_KIND, JUDGE_KIND, Shiritori,
+                            ShiritoriStore, build_bot_decide_task_content,
                             build_judge_prompt, build_judge_task_content,
                             build_reading_prompt, effective_last_kana,
-                            expected_start, field_of, format_bot_term,
-                            format_duplicate, format_judged,
-                            format_judged_with_meaning, format_mismatch,
-                            format_ng, format_no_reading, format_not_kana,
-                            format_unknown, is_kana_only, kata_to_hira,
-                            normalize_term, parse_bot_turn_reply,
-                            parse_judge_reply, parse_judge_response,
-                            parse_reading_response, validate_bot_term)
+                            expected_start, field_of, format_duplicate,
+                            format_judged, format_judged_with_meaning,
+                            format_mismatch, format_ng, format_no_reading,
+                            format_not_kana, format_unknown, is_bot_output,
+                            is_kana_only, kata_to_hira, normalize_term,
+                            parse_bot_turn_reply, parse_judge_reply,
+                            parse_judge_response, parse_reading_response)
 
 JST = ZoneInfo("Asia/Tokyo")
 
@@ -161,21 +160,26 @@ class JudgeTaskTests(unittest.TestCase):
         self.assertEqual(parse_judge_reply('{"verdict": "maybe"}'), {})
 
 
-class BotTurnTests(unittest.TestCase):
-    """連携先ClaudeへのBot用語の依頼文・返信の解析・検証。"""
+class BotDecideTests(unittest.TestCase):
+    """連携先ClaudeがBotの自発投稿のタイミングを決める。
 
-    def test_task_content_has_start_and_rules(self):
-        content = build_bot_turn_task_content(
+    30分以上止まったら「出すかどうか」を聞く（kind: shiritori_bot_turn_decide）。
+    Bot側の気まぐれ参加（20%）はない。
+    """
+
+    def test_task_content_asks_whether_to_post(self):
+        content = build_bot_decide_task_content(
             "み", ["さんすう", "うみ"])
+        self.assertIn("出すかどうか決めてください", content)
         self.assertIn("「み」から始まる", content)
         self.assertIn("さんすう", content)
         self.assertIn("うみ", content)
         self.assertIn("カタカナ用語", content)
-        self.assertIn('{"kana": "ひらがなの用語", "kanji": "漢字", "subject": "科目"}', content)
-        self.assertIn("JSONのみ", content)
+        self.assertIn("無言でかまいません", content)
+        self.assertNotIn("JSON", content)
 
     def test_task_content_without_used_terms(self):
-        content = build_bot_turn_task_content("み", [])
+        content = build_bot_decide_task_content("み", [])
         self.assertIn("「み」から始まる", content)
         self.assertNotIn("すでに出ている", content)
 
@@ -194,30 +198,16 @@ class BotTurnTests(unittest.TestCase):
         self.assertEqual(parse_bot_turn_reply(""), {})
         self.assertEqual(parse_bot_turn_reply('{"kanji": "海"}'), {})
 
-    def test_validate_ok(self):
-        store = ShiritoriStore(Path("/tmp/nonexistent-shiritori-a.json"),
-                               Path("/tmp/nonexistent-shiritori-a-backup.json"))
-        term = {"kana": "うみ", "kanji": "海", "subject": "地理"}
-        self.assertEqual(validate_bot_term(term, "う", store), term)
-
-    def test_validate_wrong_start(self):
-        store = ShiritoriStore(Path("/tmp/nonexistent-shiritori-b.json"),
-                               Path("/tmp/nonexistent-shiritori-b-backup.json"))
-        term = {"kana": "かぜ", "kanji": "風", "subject": "理科"}
-        self.assertIsNone(validate_bot_term(term, "う", store))
-
-    def test_validate_not_kana(self):
-        store = ShiritoriStore(Path("/tmp/nonexistent-shiritori-c.json"),
-                               Path("/tmp/nonexistent-shiritori-c-backup.json"))
-        term = {"kana": "海", "kanji": "海", "subject": "地理"}
-        self.assertIsNone(validate_bot_term(term, "う", store))
-
-    def test_validate_duplicate(self):
-        store = ShiritoriStore(Path("/tmp/nonexistent-shiritori-d.json"),
-                               Path("/tmp/nonexistent-shiritori-d-backup.json"))
-        store.record_word("うみ", "海", "地理", 1)
-        term = {"kana": "うみ", "kanji": "海", "subject": "地理"}
-        self.assertIsNone(validate_bot_term(term, "う", store))
+    def test_is_bot_output(self):
+        # 判定文・エラー文・考え中表示は判定対象外
+        self.assertTrue(is_bot_output("## 算数\n科目：数学（理系）"))
+        self.assertTrue(is_bot_output("❌ 前の語の末尾と合いません"))
+        self.assertTrue(is_bot_output("🤔 判定中…"))
+        self.assertTrue(is_bot_output("🤖 30分止まったので、ぼくが出します"))
+        # 用語そのものは判定対象
+        self.assertFalse(is_bot_output("さんすう"))
+        self.assertFalse(is_bot_output("算数"))
+        self.assertFalse(is_bot_output("energy"))
 
 
 class FormatTests(unittest.TestCase):
@@ -272,17 +262,6 @@ class FormatTests(unittest.TestCase):
 
     def test_not_kana(self):
         self.assertEqual(format_not_kana(), "❌ ひらがなかカタカナで送ってください")
-
-    def test_bot_term(self):
-        text = format_bot_term("うみ", "海", "地理", "み")
-        self.assertEqual(text, "## 海\n科目：地理（文系）\n\n# 次は「み」から")
-        idle = format_bot_term("うみ", "海", "地理", "み", idle=True)
-        self.assertEqual(idle, "## 海\n科目：地理（文系）\n\n# 次は「み」から")
-
-    def test_bot_term_with_n(self):
-        text = format_bot_term("やまん", "山", "地理", "ま")
-        self.assertIn("1つ前の「ま」から続けます", text)
-        self.assertIn('# 次は「ま」から', text)
 
 
 class StoreTests(unittest.TestCase):
@@ -382,8 +361,7 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         self.cog = Shiritori(fake_bot(), store=store)
         # v0.3: ユーザー回答ではGroqは読み変換だけ（self投稿の判定は別途差し替える）
         self.cog._groq_json = AsyncMock(return_value={"kana": "さんすう"})
-        self.cog._request_bot_term = AsyncMock(return_value=None)
-        self.cog._rng = __import__("random").Random(0)  # Bot参加は確率0寄りに
+        self.cog._request_bot_decide = AsyncMock(return_value=None)
 
     def tearDown(self):
         for p in self.tmp.iterdir():
@@ -482,7 +460,40 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         # 好感度判定用の daily 記録とアンケートDMには入れない
         self.assertEqual(self.cog.store.daily_summary(), {})
         msg.author.send.assert_not_awaited()
-        self.cog._request_bot_term.assert_not_awaited()
+        self.cog._request_bot_decide.assert_not_awaited()
+
+    async def test_own_bot_kanji_term_is_judged_with_reading(self):
+        # Bot名義で漢字の用語が投稿されたら、Groqで読みを取ってから判定する
+        self.cog._groq_json = AsyncMock(side_effect=[
+            {"kana": "さんすう"},  # 読み変換
+            {"kanji": "算数", "subject": "数学", "subjects": ["数学"]},  # 科目判定
+        ])
+        msg = fake_message("算数", author_id=1)
+        msg.author.bot = True
+        await self.cog.on_message(msg)
+        self.assertEqual(self.cog._groq_json.await_count, 2)
+        msg.add_reaction.assert_awaited_with("✅")
+        self.assertIn("## 算数", msg.reply.await_args.args[0])
+        self.assertIn('# 次は「う」から', msg.reply.await_args.args[0])
+        self.assertTrue(self.cog.store.is_duplicate("さんすう"))
+        self.assertTrue(self.cog.store.data["last_by_bot"])
+        self.assertEqual(self.cog.store.data["words"]["さんすう"]["kanji"], "算数")
+
+    async def test_own_bot_kanji_term_no_reading_is_error(self):
+        # 漢字の読みが取れなければエラー（判定はしない）
+        self.cog._groq_json = AsyncMock(return_value={})
+        msg = fake_message("算数", author_id=1)
+        msg.author.bot = True
+        await self.cog.on_message(msg)
+        msg.add_reaction.assert_awaited_with("❌")
+        self.assertEqual(msg.reply.await_args.args[0], format_no_reading())
+        self.assertFalse(self.cog.store.is_duplicate("さんすう"))
+
+    async def test_user_answer_never_requests_bot_decide(self):
+        # ユーザー回答ではBotの自発投稿は起きない（20%の気まぐれ参加はなし）
+        msg = fake_message("算数")
+        await self.cog.on_message(msg)
+        self.cog._request_bot_decide.assert_not_awaited()
 
     async def test_own_bot_judgement_post_is_ignored(self):
         # 判定結果など、かなだけではない自分の投稿ではループしない
@@ -533,8 +544,8 @@ def fake_channel():
     return channel
 
 
-class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
-    """Bot用語のリレー経路。GroqはBotの用語には使わない。"""
+class BotDecideRelayTests(unittest.IsolatedAsyncioTestCase):
+    """「出すかどうか」のリレー経路。GroqはBotの用語には使わない。"""
 
     def setUp(self):
         self.tmp = Path(__file__).resolve().parent / "tmp_shiritori_test3"
@@ -551,10 +562,10 @@ class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
                           "subjects": ["数学"]})
         # 待ち受けのポーリングを速くする
         self._patch_poll = unittest.mock.patch.object(
-            shiritori_mod, "BOT_TURN_POLL_SECONDS", 0.01)
+            shiritori_mod, "BOT_DECIDE_POLL_SECONDS", 0.01)
         self._patch_poll.start()
         self._patch_timeout = unittest.mock.patch.object(
-            shiritori_mod, "BOT_TURN_TIMEOUT_SECONDS", 0.05)
+            shiritori_mod, "BOT_DECIDE_TIMEOUT_SECONDS", 0.05)
         self._patch_timeout.start()
 
     def tearDown(self):
@@ -569,41 +580,37 @@ class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(task)
         await task
 
-    async def test_request_enqueues_relay_task(self):
+    async def test_request_enqueues_decide_task(self):
         channel = fake_channel()
-        await self.cog._request_bot_term(channel, "う", idle=False)
+        await self.cog._request_bot_decide(channel, "う")
         channel.send.assert_awaited_once()
         self.relay.enqueue_task.assert_awaited_once()
         args = self.relay.enqueue_task.await_args.args
         self.assertEqual(args[0], channel._anchor)
-        self.assertEqual(args[1], BOT_TURN_KIND)
+        self.assertEqual(args[1], BOT_DECIDE_KIND)
+        self.assertIn("出すかどうか決めてください", args[2])
         self.assertIn("「う」から始まる", args[2])
         self.assertTrue(self.cog._bot_turn_pending)
+        self.assertIsNotNone(self.cog._last_decide_request)
         # Groqは呼ばれていない
         self.cog._groq_json.assert_not_awaited()
         await self._await_bot_turn_task()
         self.assertFalse(self.cog._bot_turn_pending)
 
-    async def test_reply_accepted_and_raw_reply_deleted(self):
+    async def test_decide_within_30min_is_not_sent(self):
+        # 前回の依頼から30分未満なら送らない
+        self.cog._last_decide_request = datetime.now(JST)
         channel = fake_channel()
-        raw = SimpleNamespace(
-            id=888,
-            content='{"kana": "うみ", "kanji": "海", "subject": "地理"}',
-            delete=AsyncMock(return_value=None))
-        channel.fetch_message = AsyncMock(return_value=raw)
-        self.relay.queue.get = AsyncMock(return_value={
-            "state": "done", "silent": False, "result_message_id": "888"})
-        await self.cog._request_bot_term(channel, "う", idle=False)
+        await self.cog._request_bot_decide(channel, "う")
+        channel.send.assert_not_awaited()
+        self.relay.enqueue_task.assert_not_awaited()
+
+    async def test_decide_after_30min_is_sent(self):
+        self.cog._last_decide_request = datetime.now(JST) - timedelta(minutes=31)
+        channel = fake_channel()
+        await self.cog._request_bot_decide(channel, "う")
+        self.relay.enqueue_task.assert_awaited_once()
         await self._await_bot_turn_task()
-        raw.delete.assert_awaited_once()
-        channel._anchor.delete.assert_awaited_once()
-        # 整えたBotの用語だけが投稿され、重複チェックにも記録される
-        sent = [c.args[0] for c in channel.send.await_args_list]
-        self.assertTrue(any("## 海\n科目：地理（文系）" in s for s in sent))
-        # Botの投稿にも ✅ が付く
-        channel._anchor.add_reaction.assert_awaited_once_with("✅")
-        self.assertTrue(self.cog.store.is_duplicate("うみ"))
-        self.cog._groq_json.assert_not_awaited()
 
     async def test_plain_kana_reply_left_for_self_judgement(self):
         # 素のひらがなでの返信は消さずに残し、on_messageの判定に任せる
@@ -614,7 +621,7 @@ class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
         channel.fetch_message = AsyncMock(return_value=raw)
         self.relay.queue.get = AsyncMock(return_value={
             "state": "done", "silent": False, "result_message_id": "888"})
-        await self.cog._request_bot_term(channel, "う", idle=False)
+        await self.cog._request_bot_decide(channel, "う")
         await self._await_bot_turn_task()
         raw.delete.assert_not_awaited()
         channel._anchor.delete.assert_awaited_once()
@@ -623,49 +630,82 @@ class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("## 海" in s for s in sent))
         self.assertFalse(self.cog.store.is_duplicate("うみ"))
 
-    async def test_invalid_reply_stays_silent(self):
+    async def test_plain_kanji_reply_left_for_self_judgement(self):
+        # 素の漢字での返信も消さずに残し、on_messageの判定に任せる
         channel = fake_channel()
         raw = SimpleNamespace(
-            id=888,
-            content='{"kana": "かぜ", "kanji": "風", "subject": "理科"}',
+            id=888, content="海",
             delete=AsyncMock(return_value=None))
         channel.fetch_message = AsyncMock(return_value=raw)
         self.relay.queue.get = AsyncMock(return_value={
             "state": "done", "silent": False, "result_message_id": "888"})
-        await self.cog._request_bot_term(channel, "う", idle=False)
+        await self.cog._request_bot_decide(channel, "う")
+        await self._await_bot_turn_task()
+        raw.delete.assert_not_awaited()
+        channel._anchor.delete.assert_awaited_once()
+        sent = [c.args[0] for c in channel.send.await_args_list]
+        self.assertEqual(len(sent), 1)  # 目印だけ
+
+    async def test_json_reply_reposted_as_kana_term(self):
+        # JSONで返ってきた場合は、用語だけをBotの用語として投稿し直す
+        channel = fake_channel()
+        raw = SimpleNamespace(
+            id=888,
+            content='{"kana": "うみ", "kanji": "海", "subject": "地理"}',
+            delete=AsyncMock(return_value=None))
+        channel.fetch_message = AsyncMock(return_value=raw)
+        self.relay.queue.get = AsyncMock(return_value={
+            "state": "done", "silent": False, "result_message_id": "888"})
+        await self.cog._request_bot_decide(channel, "う")
         await self._await_bot_turn_task()
         raw.delete.assert_awaited_once()
-        # 用語の投稿は目印以外になく、記録もされない
+        channel._anchor.delete.assert_awaited_once()
+        # 判定文ではなく、素の用語だけが投稿される
         sent = [c.args[0] for c in channel.send.await_args_list]
-        self.assertFalse(any("ぼくの番" in s or "30分止まった" in s for s in sent))
-        self.assertFalse(self.cog.store.is_duplicate("かぜ"))
+        self.assertIn("うみ", sent)
+        self.assertFalse(any("## 海" in s for s in sent))
+
+    async def test_json_reply_without_kana_stays_silent(self):
+        channel = fake_channel()
+        raw = SimpleNamespace(
+            id=888, content='{"kanji": "海"}',
+            delete=AsyncMock(return_value=None))
+        channel.fetch_message = AsyncMock(return_value=raw)
+        self.relay.queue.get = AsyncMock(return_value={
+            "state": "done", "silent": False, "result_message_id": "888"})
+        await self.cog._request_bot_decide(channel, "う")
+        await self._await_bot_turn_task()
+        raw.delete.assert_awaited_once()
+        sent = [c.args[0] for c in channel.send.await_args_list]
+        self.assertEqual(len(sent), 1)  # 目印だけ
+        self.assertFalse(self.cog.store.is_duplicate("うみ"))
 
     async def test_silent_reply_stays_silent(self):
         channel = fake_channel()
         self.relay.queue.get = AsyncMock(return_value={
             "state": "done", "silent": True})
-        await self.cog._request_bot_term(channel, "う", idle=False)
+        await self.cog._request_bot_decide(channel, "う")
         await self._await_bot_turn_task()
         channel._anchor.delete.assert_awaited_once()
         sent = [c.args[0] for c in channel.send.await_args_list]
-        self.assertFalse(any("ぼくの番" in s for s in sent))
+        self.assertEqual(len(sent), 1)  # 目印だけ
         self.relay.mark_fallback_done.assert_not_awaited()
 
     async def test_timeout_stays_silent_and_blocks_late_reply(self):
         channel = fake_channel()
         self.relay.queue.get = AsyncMock(return_value={"state": "pending"})
-        await self.cog._request_bot_term(channel, "う", idle=True)
+        await self.cog._request_bot_decide(channel, "う")
         await self._await_bot_turn_task()
         self.relay.mark_fallback_done.assert_awaited_once_with(777)
         channel._anchor.delete.assert_awaited_once()
         sent = [c.args[0] for c in channel.send.await_args_list]
-        self.assertFalse(any("30分止まったので、ぼくが出します\n" in s for s in sent))
+        self.assertEqual(len(sent), 1)  # 目印だけ
         self.cog._groq_json.assert_not_awaited()
 
     async def test_relay_disabled_stays_silent(self):
         self.relay.enabled = False
         channel = fake_channel()
-        await self.cog._request_bot_term(channel, "う", idle=False)
+        await self.cog._request_bot_decide(channel, "う")
         channel.send.assert_not_awaited()
         self.relay.enqueue_task.assert_not_awaited()
         self.assertFalse(self.cog._bot_turn_pending)
@@ -673,7 +713,7 @@ class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
     async def test_enqueue_failure_stays_silent(self):
         self.relay.enqueue_task = AsyncMock(return_value=False)
         channel = fake_channel()
-        await self.cog._request_bot_term(channel, "う", idle=False)
+        await self.cog._request_bot_decide(channel, "う")
         channel._anchor.delete.assert_awaited_once()
         self.assertFalse(self.cog._bot_turn_pending)
         self.assertIsNone(self.cog._bot_turn_task)
@@ -681,8 +721,8 @@ class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
     async def test_second_request_while_pending_is_ignored(self):
         channel = fake_channel()
         self.relay.queue.get = AsyncMock(return_value={"state": "pending"})
-        await self.cog._request_bot_term(channel, "う", idle=False)
-        await self.cog._request_bot_term(channel, "う", idle=False)
+        await self.cog._request_bot_decide(channel, "う")
+        await self.cog._request_bot_decide(channel, "う")
         self.assertEqual(self.relay.enqueue_task.await_count, 1)
         await self._await_bot_turn_task()
 
@@ -706,7 +746,6 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         self.bot.get_cog = lambda name: self.relay if name == "RelayBridge" else None
         self.cog = Shiritori(self.bot, store=store)
         self.cog._groq_json = AsyncMock(return_value={"kana": "さんすう"})
-        self.cog._rng = __import__("random").Random(0)  # Bot参加は確率0寄りに
         self._patch_poll = unittest.mock.patch.object(
             shiritori_mod, "JUDGE_POLL_SECONDS", 0.01)
         self._patch_poll.start()
