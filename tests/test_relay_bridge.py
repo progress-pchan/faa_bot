@@ -25,7 +25,8 @@ from cogs.relay_bridge import (AFFINITY_AUTO_MAX_AMOUNT, APPROVAL_ADMIN_ID,
                                kyote_decision_content, kyote_decision_payload,
                                parse_affinity_adjust_payload,
                                parse_approval_button_custom_id,
-                               parse_kyote_button_custom_id)
+                               parse_kyote_button_custom_id,
+                               parse_shiritori_correct_payload)
 
 
 def make_item(event_id="100", **overrides):
@@ -1023,6 +1024,86 @@ class AffinityAdjustPayloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_affinity_adjust_payload(
                 {"user_id": "1", "amount": 5, "reason": "あ" * 201})
+
+
+class ShiritoriCorrectPayloadTests(unittest.TestCase):
+    def test_valid_payload(self):
+        parsed = parse_shiritori_correct_payload(
+            {"term": " 算数 ", "reading": "さんすう", "subject": "数学",
+             "user_id": "42"})
+        self.assertEqual(parsed, {"term": "算数", "reading": "さんすう",
+                                  "subject": "数学", "user_id": 42})
+        parsed = parse_shiritori_correct_payload(
+            {"term": "算数", "reading": "さんすう", "subject": "数学",
+             "user_id": 42})
+        self.assertEqual(parsed["user_id"], 42)
+
+    def test_invalid_payload(self):
+        valid = {"term": "算数", "reading": "さんすう", "subject": "数学",
+                 "user_id": "42"}
+        for body in (None, [], {},
+                     {**valid, "term": ""}, {**valid, "term": "  "},
+                     {**valid, "reading": None}, {**valid, "subject": 1},
+                     {**valid, "user_id": ""}, {**valid, "user_id": "abc"},
+                     {**valid, "user_id": True}, {**valid, "user_id": 1.5},
+                     {**valid, "term": "あ" * 101},
+                     {**valid, "reading": "あ" * 101},
+                     {**valid, "subject": "あ" * 51}):
+            with self.assertRaises(ValueError):
+                parse_shiritori_correct_payload(body)
+
+
+class ShiritoriCorrectHandlerTests(unittest.IsolatedAsyncioTestCase):
+    def _cog(self, tmp, shiritori_cog):
+        bot = SimpleNamespace(
+            config={"RELAY_KEY": "secret",
+                    "RELAY_QUEUE_PATH": str(Path(tmp) / "q.json"),
+                    "TTS_QUEUE_PATH": str(Path(tmp) / "tts.json"),
+                    "TTS_MODELS_PATH": str(Path(tmp) / "models.json"),
+                    "RELAY_QUIZ_PATH": str(Path(tmp) / "quiz.json")},
+            get_cog=lambda name: shiritori_cog if name == "Shiritori" else None)
+        return RelayBridge(bot)
+
+    def _request(self, body, key="secret"):
+        async def json_body():
+            return body
+        return SimpleNamespace(headers={"X-Relay-Key": key}, json=json_body)
+
+    async def test_correct_calls_store_and_returns_next_kana(self):
+        calls = []
+
+        def correct_ng(term, reading, subject, user_id):
+            calls.append((term, reading, subject, user_id))
+            return {"removed_penalties": 1, "next_kana": "う"}
+
+        shiritori_cog = SimpleNamespace(
+            store=SimpleNamespace(correct_ng=correct_ng))
+        with TemporaryDirectory() as tmp:
+            cog = self._cog(tmp, shiritori_cog)
+            response = await cog._handle_shiritori_correct(self._request(
+                {"term": "算数", "reading": "さんすう", "subject": "数学",
+                 "user_id": "42"}))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.loads(response.text),
+                         {"ok": True, "next_kana": "う",
+                          "removed_penalties": 1})
+        self.assertEqual(calls, [("算数", "さんすう", "数学", 42)])
+
+    async def test_unauthorized_and_invalid_and_unavailable(self):
+        valid = {"term": "算数", "reading": "さんすう", "subject": "数学",
+                 "user_id": "42"}
+        with TemporaryDirectory() as tmp:
+            cog = self._cog(tmp, None)
+            response = await cog._handle_shiritori_correct(
+                self._request(valid, key="wrong"))
+            self.assertEqual(response.status, 401)
+            response = await cog._handle_shiritori_correct(
+                self._request({**valid, "reading": ""}))
+            self.assertEqual(response.status, 400)
+            # Shiritori Cog が無ければ503
+            response = await cog._handle_shiritori_correct(
+                self._request(valid))
+            self.assertEqual(response.status, 503)
 
 
 class AdjustByRelayTests(unittest.TestCase):
