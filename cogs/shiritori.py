@@ -442,6 +442,10 @@ def format_judged_with_meaning(kanji: str, subject: str, meaning: str,
         lines.append(f"意味：{meaning}")
     lines.append("")
     lines.append(f"# 次は「{next_kana}」から")
+    if meaning:
+        # ダウトルール：意味には意図的な嘘が混ざることがあるため、
+        # 告発の案内を一番最後に入れる（嘘の有無によらず常に入れる）
+        lines.append("-# このメッセージに「ダウト」と返信して意図的な嘘を告発する")
     return "\n".join(lines)
 
 

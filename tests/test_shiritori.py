@@ -336,7 +336,8 @@ class FormatTests(unittest.TestCase):
             "算数", "数学", "数の計算や図形を扱う学問", "う")
         self.assertEqual(
             text, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
-                  "# 次は「う」から")
+                  "# 次は「う」から\n"
+                  "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する")
 
     def test_judged_with_meaning_no_meaning(self):
         text = format_judged_with_meaning("算数", "数学", "", "う")
@@ -1006,7 +1007,8 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         edited = placeholder.edit.await_args.kwargs["content"]
         self.assertEqual(
             edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
-                    "# 次は「う」から")
+                    "# 次は「う」から\n"
+                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する")
         placeholder.add_reaction.assert_awaited_once_with("✅")
         raw.delete.assert_awaited_once()
         # 仮記録の科目が補完される
@@ -1034,7 +1036,8 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         edited = placeholder.edit.await_args.kwargs["content"]
         self.assertEqual(
             edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
-                    "# 次は「う」から")
+                    "# 次は「う」から\n"
+                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する")
         placeholder.add_reaction.assert_awaited_once_with("✅")
         # 生投稿の読み取り・削除は行われない
         msg.channel.fetch_message.assert_not_awaited()
@@ -1183,7 +1186,8 @@ class SelfJudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         edited = placeholder.edit.await_args.kwargs["content"]
         self.assertEqual(
             edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
-                    "# 次は「う」から")
+                    "# 次は「う」から\n"
+                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する")
         placeholder.add_reaction.assert_awaited_once_with("✅")
         raw.delete.assert_awaited_once()
         # 仮記録の科目が補完される
