@@ -295,6 +295,55 @@ class RelayServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 502)
         self.assertEqual((await self.queue.get("100"))["state"], "processing")
 
+    async def test_result_saves_without_posting(self):
+        await self.enqueue_and_claim()
+        judged = {"verdict": "ok", "subject": "数学",
+                  "meaning": "数の計算や図形を扱う学問"}
+        status, payload = await self.service.result("100", judged)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"ok": True})
+        # Discordへの投稿は発生しない
+        self.assertEqual(self.posted, [])
+        item = await self.queue.get("100")
+        self.assertEqual(item["state"], "done")
+        self.assertEqual(item["result"], judged)
+        self.assertNotIn("result_message_id", item)
+
+    async def test_result_accepts_string(self):
+        await self.enqueue_and_claim()
+        status, _ = await self.service.result("100", '{"verdict": "ng"}')
+        self.assertEqual(status, 200)
+        self.assertEqual((await self.queue.get("100"))["result"],
+                         '{"verdict": "ng"}')
+        self.assertEqual(self.posted, [])
+
+    async def test_result_unknown_event(self):
+        status, _ = await self.service.result("999", {"verdict": "ok"})
+        self.assertEqual(status, 404)
+
+    async def test_result_requires_processing(self):
+        await self.queue.enqueue(make_item())   # claim していない
+        status, payload = await self.service.result("100", {"verdict": "ok"})
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["state"], "pending")
+        # 既に done の項目も拒否される
+        await self.service.fetch_queue(10)
+        await self.service.silent("100")
+        status, payload = await self.service.result("100", {"verdict": "ok"})
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["state"], "done")
+
+    async def test_result_rejects_empty_and_oversized(self):
+        await self.enqueue_and_claim()
+        for bad in (None, "", {}, [], 123):
+            status, _ = await self.service.result("100", bad)
+            self.assertEqual(status, 400, bad)
+        status, _ = await self.service.result(
+            "100", {"meaning": "あ" * 5000})
+        self.assertEqual(status, 400)
+        # 拒否されても processing のまま（後から正しい結果を送れる）
+        self.assertEqual((await self.queue.get("100"))["state"], "processing")
+
     async def test_silent_and_release(self):
         await self.enqueue_and_claim()
         status, _ = await self.service.silent("100")

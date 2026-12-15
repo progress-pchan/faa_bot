@@ -792,6 +792,45 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("算数", args[2])
         self.assertIn("さんすう", args[2])
 
+    async def test_ok_from_saved_result_without_post(self):
+        # /relay/result 経由：判定JSONはチャンネルに投稿されず、
+        # 項目に保存された result から直接判定が適用される
+        msg, placeholder, raw = self._setup_answer(
+            '{"verdict": "ok", "subject": "数学", "meaning": "数の計算や図形を扱う学問"}')
+        self.relay.queue.get = AsyncMock(return_value={
+            "state": "done", "silent": False,
+            "result": {"verdict": "ok", "subject": "数学",
+                       "meaning": "数の計算や図形を扱う学問"}})
+        await self.cog.on_message(msg)
+        await self.cog._judge_tasks[0]
+        placeholder.edit.assert_awaited_once()
+        edited = placeholder.edit.await_args.kwargs["content"]
+        self.assertEqual(
+            edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
+                    "# 次は「う」から")
+        placeholder.add_reaction.assert_awaited_once_with("✅")
+        # 生投稿の読み取り・削除は行われない
+        msg.channel.fetch_message.assert_not_awaited()
+        raw.delete.assert_not_awaited()
+        self.assertEqual(self.cog.store.data["words"]["さんすう"]["subject"],
+                         "数学")
+
+    async def test_ng_from_saved_result_string(self):
+        # result が文字列（JSON文字列）でも判定が適用される
+        msg, placeholder, raw = self._setup_answer(
+            '{"verdict": "ng", "reason": "受験に出てこない言葉です"}')
+        self.relay.queue.get = AsyncMock(return_value={
+            "state": "done", "silent": False,
+            "result": '{"verdict": "ng", "reason": "受験に出てこない言葉です"}'})
+        await self.cog.on_message(msg)
+        await self.cog._judge_tasks[0]
+        placeholder.delete.assert_awaited_once()
+        summary = self.cog.store.daily_summary()
+        self.assertEqual(summary["42"]["penalties"],
+                         [{"term": "さんすう", "reason": "受験に出てこない言葉です"}])
+        msg.channel.fetch_message.assert_not_awaited()
+        raw.delete.assert_not_awaited()
+
     async def test_ng_sends_new_message_and_records_penalty(self):
         msg, placeholder, raw = await self._answer_and_await_judgement(
             '{"verdict": "ng", "reason": "受験に出てこない言葉です"}')

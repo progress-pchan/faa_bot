@@ -17,6 +17,10 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
   POST /relay/reply          {event_id, text, reaction?} processing の場合だけ
                              元のメンションへのリプライ形式で投稿し、done にする
   POST /relay/silent         {event_id} 無言判定として done にする
+  POST /relay/result         {event_id, result} processing の場合だけ
+                             結果（JSONオブジェクトまたは文字列）を項目に
+                             保存して done にする。Discordへは投稿しない
+                             （判定JSON等、チャンネルに見せたくない結果用）
   POST /relay/release        {event_id} 処理失敗時に pending へ戻す
   POST /relay/ops            {event_id, operations: [{name, args}, ...]}
                              連携先Claudeが解釈したBot操作（タスク・好感度・
@@ -126,6 +130,8 @@ LEASE_SECONDS = 900           # processing のまま放置された項目を pen
 CONTEXT_MESSAGES = 8          # キュー項目に含める直前の文脈の件数
 CONTEXT_CHARS = 300           # 文脈1件の最大文字数
 MAX_REPLY_CHARS = 2000        # Discordの投稿上限
+MAX_RESULT_CHARS = 4000       # /relay/result の結果上限（JSON文字列化した長さ。
+                              # 判定JSON等の短い結果を想定し、返信上限の2倍まで）
 MAX_OPS_PER_REQUEST = 6       # /relay/ops で1回に実行できる操作数（ChatOpsの上限と揃える）
 FLAG_CACHE_SECONDS = 2        # /relay/flag の結果キャッシュ（負荷対策）
 FLAG_RATE_LIMIT = 120         # /relay/flag の1分あたりIP別リクエスト上限
@@ -559,6 +565,17 @@ class RelayQueue:
             event_id, {STATE_PROCESSING}, STATE_DONE,
             silent=True, claimed_at=None)
 
+    async def complete_result(self, event_id: str, result) -> dict | None:
+        """結果を保存して done にする（Discordへは投稿しない）。
+
+        DM項目の内容消去は _transition 側で行われる。result 自体は
+        判定JSON等の私的情報を含まない結果を想定し、done後も項目と
+        同じ保持期間で残る（待ち受け側が読み取るため）。
+        """
+        return await self._transition(
+            event_id, {STATE_PROCESSING}, STATE_DONE,
+            result=result, claimed_at=None)
+
     async def release(self, event_id: str) -> dict | None:
         return await self._transition(
             event_id, {STATE_PROCESSING}, STATE_PENDING, claimed_at=None)
@@ -629,6 +646,27 @@ class RelayService:
         if item is None:
             return 404, {"error": "unknown event_id"}
         if await self.queue.silent(str(event_id)) is None:
+            return 409, {"error": "not processing", "state": item.get("state")}
+        return 200, {"ok": True}
+
+    async def result(self, event_id, result) -> tuple[int, dict]:
+        """結果を保存して done にする。Discordへは一切投稿しない。
+
+        しりとりの判定JSONのように、チャンネルに一瞬でも見せたくない
+        結果を待ち受け側（Bot内部）へ渡すための受け口。
+        """
+        if not isinstance(result, (dict, str)) or result == "" or result == {}:
+            return 400, {"error": "result is required"}
+        try:
+            encoded = json.dumps(result, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return 400, {"error": "result must be JSON serializable"}
+        if len(encoded) > MAX_RESULT_CHARS:
+            return 400, {"error": "result is too large"}
+        item = await self.queue.get(str(event_id))
+        if item is None:
+            return 404, {"error": "unknown event_id"}
+        if await self.queue.complete_result(str(event_id), result) is None:
             return 409, {"error": "not processing", "state": item.get("state")}
         return 200, {"ok": True}
 
@@ -1154,6 +1192,7 @@ class RelayBridge(commands.Cog):
             app.router.add_get("/relay/queue", self._handle_queue)
             app.router.add_post("/relay/reply", self._handle_reply)
             app.router.add_post("/relay/silent", self._handle_silent)
+            app.router.add_post("/relay/result", self._handle_result)
             app.router.add_post("/relay/release", self._handle_release)
             app.router.add_post("/relay/ops", self._handle_ops)
             app.router.add_post("/relay/affinity-adjust",
@@ -1407,6 +1446,16 @@ class RelayBridge(commands.Cog):
         if body is None or not body.get("event_id"):
             return web.json_response({"error": "event_id is required"}, status=400)
         status, payload = await self.service.silent(body["event_id"])
+        return web.json_response(payload, status=status)
+
+    async def _handle_result(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None or not body.get("event_id"):
+            return web.json_response({"error": "event_id is required"}, status=400)
+        status, payload = await self.service.result(
+            body["event_id"], body.get("result"))
         return web.json_response(payload, status=status)
 
     async def _handle_release(self, request: web.Request) -> web.Response:

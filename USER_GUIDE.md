@@ -387,7 +387,8 @@ Bot への DM でも同じように返答します（対象は深志学術ネッ
 通常メンションは、Bot 本体（Wispbyte 側）がキューに保存し、連携先 Muse が HTTP API でキューだけを確認して返信文を戻します。投稿は Bot 本体が行い、Discord トークンが Wispbyte の外に出ることはありません。
 
 - 有効化には `.env` の `RELAY_KEY`（リレー用キー）と `RELAY_PORT`（Wispbyte の割り当てポート）が必要です。未設定の場合は従来通りフォールバックのみで動作します
-- API: `GET /relay/flag`（未処理の有無のみ・未認証）、`GET /relay/queue`（取得して処理中に変更）、`POST /relay/reply`（返信を投稿）、`POST /relay/silent`（無言判定）、`POST /relay/release`（未処理へ戻す）、`POST /relay/ops`（Bot操作の実行）。`flag` 以外は `X-Relay-Key` ヘッダー必須です
+- API: `GET /relay/flag`（未処理の有無のみ・未認証）、`GET /relay/queue`（取得して処理中に変更）、`POST /relay/reply`（返信を投稿）、`POST /relay/silent`（無言判定）、`POST /relay/result`（結果を保存して完了。チャンネルへは投稿しない）、`POST /relay/release`（未処理へ戻す）、`POST /relay/ops`（Bot操作の実行）。`flag` 以外は `X-Relay-Key` ヘッダー必須です
+- `POST /relay/result` は、しりとりの判定JSONのようにチャンネルに見せたくない結果を Bot 内部の待ち受けへ渡すための受け口です。`{event_id, result}`（result は JSON オブジェクトまたは文字列、JSON文字列化して4000文字まで）を受け付け、処理中の項目に結果を保存して完了にします。Discord へは一切投稿されません
 - キューは `relay_queue.json` に保存され、再起動後も未処理分が残ります。Groq フォールバックが投稿した項目は閉じられ、遅れてきた Muse 側の返信は投稿されません
 - Bot への DM は、深志学術ネットワーク（ギルドID `1502415792036249734`）のメンバーからのものだけが `kind="dm_message"` でキューへ入ります。項目は `event_id`（メッセージID）・`channel_id`（DMチャンネルID）・`author_id`・`author`・`content`・`created_at`・`context`（直前8件）・`attachments`（`filename`・`url`・`size`・`content_type`）を含み、`guild_id` は空文字です。返信・無言判定・差し戻しはメンションと同じ API で、返信は DM チャンネルへ投稿されます。分担（緊急文言・Deep は Groq 即答、特編の時間割は本体機能、約10分無返答で Groq フォールバック）もメンションと同じです。DM の本文・文脈・添付・表示名は、項目が閉じられた時点でキューの保存分から消去され、Bot 側のログにも本文や送信者情報は出ません。`/relay/ops`（Bot操作）は従来通りサーバー内の発言だけが対象で、DM では使えません
 - `POST /relay/affinity-adjust` では、連携先 Muse（Pちゃん）が公開チャンネルの会話の様子を見て判断した好感度の自発的な増減を受け付けます。メンションには紐付かず、1回は±20まで、対象はサーバーメンバーのみ（Botは対象外）で、理由は履歴に残りますがチャンネルへは投稿されません。DMの内容は根拠にしません
