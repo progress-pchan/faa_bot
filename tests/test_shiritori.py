@@ -15,15 +15,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from cogs import shiritori as shiritori_mod
 from cogs.shiritori import (BOT_DECIDE_KIND, JUDGE_KIND, Shiritori,
                             ShiritoriStore, build_bot_decide_task_content,
-                            build_judge_prompt, build_judge_task_content,
+                            build_judge_task_content,
                             build_reading_prompt, effective_last_kana,
                             expected_start, field_of, format_duplicate,
                             format_judged, format_judged_with_meaning,
-                            format_mismatch, format_ng, format_no_reading,
-                            format_not_kana, format_unknown, is_bot_output,
+                            format_judging, format_mismatch, format_ng,
+                            format_no_reading, format_not_kana, is_bot_output,
                             is_kana_only, kata_to_hira, normalize_term,
                             parse_bot_turn_reply, parse_judge_reply,
-                            parse_judge_response, parse_reading_response)
+                            parse_reading_response)
 
 JST = ZoneInfo("Asia/Tokyo")
 
@@ -68,29 +68,6 @@ class ChainTests(unittest.TestCase):
 
 
 class JudgeTests(unittest.TestCase):
-    def test_parse_full(self):
-        r = parse_judge_response(
-            '{"kanji": "算数", "subject": "数学", "subjects": ["数学"]}')
-        self.assertEqual(r["kanji"], "算数")
-        self.assertEqual(r["subject"], "数学")
-        self.assertEqual(r["subjects"], ["数学"])
-
-    def test_parse_multiple_subjects(self):
-        r = parse_judge_response(
-            '判定します {"kanji": "算数", "subject": "", "subjects": ["数学", "物理"]}')
-        self.assertEqual(r["subject"], "")
-        self.assertEqual(r["subjects"], ["数学", "物理"])
-
-    def test_parse_invalid(self):
-        self.assertEqual(parse_judge_response("判定できません"), {})
-        self.assertEqual(parse_judge_response(""), {})
-
-    def test_prompt_mentions_katakana_priority(self):
-        prompt = build_judge_prompt("えねるぎー")
-        self.assertIn("えねるぎー", prompt)
-        self.assertIn("カタカナ用語", prompt)
-        self.assertIn("JSON", prompt)
-
     def test_field_of(self):
         self.assertEqual(field_of("数学"), "理系")
         self.assertEqual(field_of("地理"), "文系")
@@ -136,6 +113,16 @@ class JudgeTaskTests(unittest.TestCase):
         self.assertIn('{"verdict": "ok"', content)
         self.assertIn('{"verdict": "ng"', content)
         self.assertIn("JSONのみ", content)
+
+    def test_task_content_for_bot_term_has_no_field(self):
+        # Bot自身の用語の判定依頼は、分野が「Bot」で文理の区別なしと明記する
+        content = build_judge_task_content("算数", "さんすう", "Bot",
+                                           is_bot=True)
+        self.assertIn("算数", content)
+        self.assertIn("さんすう", content)
+        self.assertIn("Bot", content)
+        self.assertIn("Bot自身の用語です", content)
+        self.assertIn("文系／理系の区別なし", content)
 
     def test_parse_reply_ok(self):
         r = parse_judge_reply(
@@ -233,6 +220,20 @@ class FormatTests(unittest.TestCase):
         text = format_judged_with_meaning("算数", "数学", "", "う")
         self.assertEqual(text, format_judged("算数", "数学", "う"))
 
+    def test_judging(self):
+        # 判定中の目印は判定結果と同じ形で、科目と意味だけ「判定中」
+        self.assertEqual(
+            format_judging("算数", "う"),
+            "## 算数\n科目：判定中\n意味：判定中\n\n# 次は「う」から")
+
+    def test_judging_with_n(self):
+        text = format_judging("山", "さ", ended_with_n=True, prev_kana="さ")
+        self.assertIn("## 山", text)
+        self.assertIn("科目：判定中", text)
+        self.assertIn("意味：判定中", text)
+        self.assertIn("1つ前の「さ」から続けます", text)
+        self.assertIn('# 次は「さ」から', text)
+
     def test_ng(self):
         self.assertEqual(
             format_ng("さんすう", "受験に出てこない言葉です"),
@@ -242,12 +243,6 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(
             format_no_reading(),
             "❌ 読みが取れませんでした。漢字か英語で送ってください")
-
-    def test_unknown_lists_multiple(self):
-        text = format_unknown("さんすう", "算数", ["数学", "物理"])
-        self.assertEqual(
-            text, "❓ 科目がはっきりしません\n"
-                  "「さんすう → 算数」の可能性：数学／物理")
 
     def test_duplicate(self):
         self.assertEqual(
@@ -359,7 +354,7 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         store = ShiritoriStore(self.tmp / "state.json",
                                self.tmp / "state_backup.json")
         self.cog = Shiritori(fake_bot(), store=store)
-        # v0.3: ユーザー回答ではGroqは読み変換だけ（self投稿の判定は別途差し替える）
+        # v0.3: Groqは読み変換だけ（ユーザー回答・Bot自身の用語とも）
         self.cog._groq_json = AsyncMock(return_value={"kana": "さんすう"})
         self.cog._request_bot_decide = AsyncMock(return_value=None)
 
@@ -373,7 +368,8 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         msg = fake_message("算数")
         await self.cog.on_message(msg)
         msg.add_reaction.assert_awaited_with("✅")
-        self.assertEqual(msg.reply.await_args.args[0], "🤔 判定中…")
+        self.assertEqual(msg.reply.await_args.args[0],
+                         format_judging("算数", "う"))
         self.assertTrue(self.cog.store.is_duplicate("さんすう"))
         self.assertEqual(self.cog.store.data["last_term"], "さんすう")
         # 判定を待たずにしりとりは続く（次の開始文字は読みの末尾）
@@ -384,7 +380,8 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         msg = fake_message("さんすう")
         await self.cog.on_message(msg)
         self.cog._groq_json.assert_not_awaited()
-        self.assertEqual(msg.reply.await_args.args[0], "🤔 判定中…")
+        self.assertEqual(msg.reply.await_args.args[0],
+                         format_judging("さんすう", "う"))
 
     async def test_english_input_reading(self):
         self.cog._groq_json = AsyncMock(return_value={"kana": "えねるぎー"})
@@ -418,17 +415,6 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         msg.add_reaction.assert_awaited_with("❌")
         self.assertIn("すでに出ています", msg.reply.await_args.args[0])
 
-    async def test_unknown_subject_lists_candidates(self):
-        # self投稿（Bot自身のかな用語）は従来通りGroqで科目判定する
-        self.cog._groq_json = AsyncMock(
-            return_value={"kanji": "算数", "subject": "",
-                          "subjects": ["数学", "物理"]})
-        msg = fake_message("さんすう", author_id=1)
-        msg.author.bot = True
-        await self.cog.on_message(msg)
-        msg.add_reaction.assert_awaited_with("✅")
-        self.assertIn("数学／物理", msg.reply.await_args.args[0])
-
     async def test_survey_dm_on_first_answer(self):
         msg = fake_message("算数")
         await self.cog.on_message(msg)
@@ -443,41 +429,47 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         msg.reply.assert_not_awaited()
         msg.add_reaction.assert_not_awaited()
 
-    async def test_own_bot_kana_term_is_judged_and_recorded(self):
-        # Bot名義でかなだけの用語が投稿されたら判定・記録する。
-        # fake_bot() の user.id は 1。
-        self.cog._groq_json = AsyncMock(
-            return_value={"kanji": "算数", "subject": "数学",
-                          "subjects": ["数学"]})
+    async def test_own_bot_kana_term_is_recorded_with_placeholder(self):
+        # Bot名義でかなだけの用語が投稿されたら、ユーザー回答と同じく
+        # 仮記録して判定中の目印を出す（Groqは呼ばない）。
+        # fake_bot() の user.id は 1。リレーが無いので判定依頼は起きない。
         msg = fake_message("さんすう", author_id=1)
         msg.author.bot = True
         await self.cog.on_message(msg)
         msg.add_reaction.assert_awaited_with("✅")
-        self.assertIn("## 算数", msg.reply.await_args.args[0])
-        self.assertIn('# 次は「う」から', msg.reply.await_args.args[0])
+        self.assertEqual(msg.reply.await_args.args[0],
+                         format_judging("さんすう", "う"))
         self.assertTrue(self.cog.store.is_duplicate("さんすう"))
         self.assertTrue(self.cog.store.data["last_by_bot"])
+        # 仮記録（科目は空）。判定は連携先Claudeに任せるので、ここでは
+        # Groqの科目判定は呼ばれない
+        self.assertEqual(self.cog.store.data["words"]["さんすう"]["kanji"],
+                         "さんすう")
+        self.assertEqual(self.cog.store.data["words"]["さんすう"]["subject"], "")
+        self.cog._groq_json.assert_not_awaited()
         # 好感度判定用の daily 記録とアンケートDMには入れない
         self.assertEqual(self.cog.store.daily_summary(), {})
         msg.author.send.assert_not_awaited()
         self.cog._request_bot_decide.assert_not_awaited()
 
-    async def test_own_bot_kanji_term_is_judged_with_reading(self):
-        # Bot名義で漢字の用語が投稿されたら、Groqで読みを取ってから判定する
-        self.cog._groq_json = AsyncMock(side_effect=[
-            {"kana": "さんすう"},  # 読み変換
-            {"kanji": "算数", "subject": "数学", "subjects": ["数学"]},  # 科目判定
-        ])
+    async def test_own_bot_kanji_term_reading_only_with_groq(self):
+        # Bot名義で漢字の用語が投稿されたら、Groqは読み変換だけに使う
+        # （科目判定はGroqではしない）。仮記録して目印を出す
+        self.cog._groq_json = AsyncMock(return_value={"kana": "さんすう"})
         msg = fake_message("算数", author_id=1)
         msg.author.bot = True
         await self.cog.on_message(msg)
-        self.assertEqual(self.cog._groq_json.await_count, 2)
+        self.assertEqual(self.cog._groq_json.await_count, 1)
+        prompt = self.cog._groq_json.await_args.args[0]
+        self.assertIn("読み", prompt)
+        self.assertNotIn("科目", prompt)
         msg.add_reaction.assert_awaited_with("✅")
-        self.assertIn("## 算数", msg.reply.await_args.args[0])
-        self.assertIn('# 次は「う」から', msg.reply.await_args.args[0])
+        self.assertEqual(msg.reply.await_args.args[0],
+                         format_judging("算数", "う"))
         self.assertTrue(self.cog.store.is_duplicate("さんすう"))
         self.assertTrue(self.cog.store.data["last_by_bot"])
         self.assertEqual(self.cog.store.data["words"]["さんすう"]["kanji"], "算数")
+        self.assertEqual(self.cog.store.data["words"]["さんすう"]["subject"], "")
 
     async def test_own_bot_kanji_term_no_reading_is_error(self):
         # 漢字の読みが取れなければエラー（判定はしない）
@@ -556,10 +548,9 @@ class BotDecideRelayTests(unittest.IsolatedAsyncioTestCase):
         self.relay = fake_relay()
         self.bot.get_cog = lambda name: self.relay if name == "RelayBridge" else None
         self.cog = Shiritori(self.bot, store=store)
-        # Groqはユーザー回答の判定だけに使い、Botの用語には使わない
+        # Groqは読み変換だけに使い、Botの用語の科目判定には使わない
         self.cog._groq_json = AsyncMock(
-            return_value={"kanji": "算数", "subject": "数学",
-                          "subjects": ["数学"]})
+            return_value={"kana": "さんすう"})
         # 待ち受けのポーリングを速くする
         self._patch_poll = unittest.mock.patch.object(
             shiritori_mod, "BOT_DECIDE_POLL_SECONDS", 0.01)
@@ -779,7 +770,11 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_ok_edits_placeholder(self):
         msg, placeholder, raw = await self._answer_and_await_judgement(
             '{"verdict": "ok", "subject": "数学", "meaning": "数の計算や図形を扱う学問"}')
-        # 目印が判定結果（意味つき）に編集され、✅ が付く
+        # 目印は判定中の形式（科目・意味だけ「判定中」）で出ていた
+        self.assertEqual(msg.reply.await_args_list[0].args[0],
+                         format_judging("算数", "う"))
+        # 目印が判定結果（意味つき）に編集され、✅ が付く。
+        # 変わるのは科目・意味の行だけで、次は「う」からは変わらない
         placeholder.edit.assert_awaited_once()
         edited = placeholder.edit.await_args.kwargs["content"]
         self.assertEqual(
@@ -832,6 +827,9 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         placeholder.edit.assert_not_awaited()
         placeholder.delete.assert_not_awaited()
         self.assertEqual(msg.reply.await_count, 1)
+        # 判定中の形式の目印がそのまま残る
+        self.assertEqual(msg.reply.await_args_list[0].args[0],
+                         format_judging("算数", "う"))
         self.assertTrue(self.cog.store.is_duplicate("さんすう"))
 
     async def test_invalid_reply_does_nothing(self):
@@ -853,6 +851,145 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_enqueue_failure_leaves_placeholder(self):
         self.relay.enqueue_task = AsyncMock(return_value=False)
         msg, placeholder, raw = self._setup_answer(
+            '{"verdict": "ok", "subject": "数学", "meaning": "数の計算"}')
+        await self.cog.on_message(msg)
+        self.assertEqual(self.cog._judge_tasks, [])
+        self.assertEqual(msg.reply.await_count, 1)
+
+
+class SelfJudgeWatchTests(unittest.IsolatedAsyncioTestCase):
+    """Bot自身の用語の科目判定（連携先Claude）の待ち受け。
+
+    ユーザー回答と同じ流れ。Groqは読み変換だけ、科目判定は
+    連携先Claude。判定でダメでも減点はしない（Botに好感度はない）。
+    """
+
+    def setUp(self):
+        self.tmp = Path(__file__).resolve().parent / "tmp_shiritori_test5"
+        self.tmp.mkdir(exist_ok=True)
+        store = ShiritoriStore(self.tmp / "state.json",
+                               self.tmp / "state_backup.json")
+        self.bot = fake_bot()
+        self.relay = fake_relay()
+        self.bot.get_cog = lambda name: self.relay if name == "RelayBridge" else None
+        self.cog = Shiritori(self.bot, store=store)
+        self.cog._groq_json = AsyncMock(return_value={"kana": "さんすう"})
+        self._patch_poll = unittest.mock.patch.object(
+            shiritori_mod, "JUDGE_POLL_SECONDS", 0.01)
+        self._patch_poll.start()
+
+    def tearDown(self):
+        self._patch_poll.stop()
+        for p in self.tmp.iterdir():
+            p.unlink()
+        self.tmp.rmdir()
+
+    def _setup_self_term(self, raw_content):
+        """Bot名義で「算数」の用語を送り、判定返信のrawを用意する。"""
+        msg = fake_message("算数", author_id=1)
+        msg.author.bot = True
+        placeholder = fake_placeholder()
+        msg.reply = AsyncMock(return_value=placeholder)
+        raw = SimpleNamespace(
+            id=888, content=raw_content,
+            delete=AsyncMock(return_value=None))
+        msg.channel.fetch_message = AsyncMock(return_value=raw)
+        return msg, placeholder, raw
+
+    async def _self_term_and_await_judgement(self, raw_content):
+        msg, placeholder, raw = self._setup_self_term(raw_content)
+        self.relay.queue.get = AsyncMock(return_value={
+            "state": "done", "silent": False, "result_message_id": "888"})
+        await self.cog.on_message(msg)
+        self.assertEqual(len(self.cog._judge_tasks), 1)
+        await self.cog._judge_tasks[0]
+        return msg, placeholder, raw
+
+    async def test_ok_edits_placeholder_and_fills_subject(self):
+        msg, placeholder, raw = await self._self_term_and_await_judgement(
+            '{"verdict": "ok", "subject": "数学", "meaning": "数の計算や図形を扱う学問"}')
+        # 目印は判定中の形式（科目・意味だけ「判定中」）で出ていた
+        self.assertEqual(msg.reply.await_args_list[0].args[0],
+                         format_judging("算数", "う"))
+        # 目印が判定結果（意味つき）に編集され、✅ が付く。
+        # 変わるのは科目・意味の行だけで、次は「う」からは変わらない
+        placeholder.edit.assert_awaited_once()
+        edited = placeholder.edit.await_args.kwargs["content"]
+        self.assertEqual(
+            edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
+                    "# 次は「う」から")
+        placeholder.add_reaction.assert_awaited_once_with("✅")
+        raw.delete.assert_awaited_once()
+        # 仮記録の科目が補完される
+        self.assertEqual(self.cog.store.data["words"]["さんすう"]["subject"], "数学")
+        self.assertTrue(self.cog.store.data["last_by_bot"])
+        # Botの用語は daily 記録に入らない（好感度判定の対象外）
+        self.assertEqual(self.cog.store.daily_summary(), {})
+        # 判定依頼は shiritori_judge で、分野は「Bot」
+        args = self.relay.enqueue_task.await_args.args
+        self.assertEqual(args[1], JUDGE_KIND)
+        self.assertIn("算数", args[2])
+        self.assertIn("さんすう", args[2])
+        self.assertIn("Bot", args[2])
+        self.assertIn("Bot自身の用語です", args[2])
+
+    async def test_ng_sends_new_message_without_penalty(self):
+        msg, placeholder, raw = await self._self_term_and_await_judgement(
+            '{"verdict": "ng", "reason": "受験に出てこない言葉です"}')
+        # 目印は消され、❌ のメッセージが新たに送られる
+        placeholder.delete.assert_awaited_once()
+        placeholder.edit.assert_not_awaited()
+        self.assertEqual(msg.reply.await_count, 2)
+        ng_text = msg.reply.await_args_list[1].args[0]
+        self.assertIn('❌ 「さんすう」', ng_text)
+        self.assertIn("受験に出てこない言葉です", ng_text)
+        # Botの用語は減点しない。重複チェックの記録は残る
+        self.assertEqual(self.cog.store.daily_summary(), {})
+        self.assertTrue(self.cog.store.is_duplicate("さんすう"))
+        # しりとりは進んだまま（巻き戻さない）
+        self.assertEqual(self.cog.store.data["last_term"], "さんすう")
+
+    async def test_no_reply_leaves_placeholder(self):
+        msg, placeholder, raw = self._setup_self_term(
+            '{"verdict": "ok", "subject": "数学", "meaning": "数の計算"}')
+        self.relay.queue.get = AsyncMock(return_value={"state": "pending"})
+        await self.cog.on_message(msg)
+        task = self.cog._judge_tasks[0]
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=0.1)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        # 何もしない：目印はそのまま、判定文も ❌ も出ない
+        placeholder.edit.assert_not_awaited()
+        placeholder.delete.assert_not_awaited()
+        self.assertEqual(msg.reply.await_count, 1)
+        # 判定中の形式の目印がそのまま残る
+        self.assertEqual(msg.reply.await_args_list[0].args[0],
+                         format_judging("算数", "う"))
+        self.assertTrue(self.cog.store.is_duplicate("さんすう"))
+
+    async def test_invalid_reply_does_nothing(self):
+        msg, placeholder, raw = await self._self_term_and_await_judgement(
+            "判定できません")
+        placeholder.edit.assert_not_awaited()
+        placeholder.delete.assert_not_awaited()
+        self.assertEqual(msg.reply.await_count, 1)
+
+    async def test_relay_disabled_leaves_placeholder(self):
+        self.relay.enabled = False
+        msg, placeholder, raw = self._setup_self_term(
+            '{"verdict": "ok", "subject": "数学", "meaning": "数の計算"}')
+        await self.cog.on_message(msg)
+        self.relay.enqueue_task.assert_not_awaited()
+        self.assertEqual(self.cog._judge_tasks, [])
+        self.assertEqual(msg.reply.await_count, 1)
+
+    async def test_enqueue_failure_leaves_placeholder(self):
+        self.relay.enqueue_task = AsyncMock(return_value=False)
+        msg, placeholder, raw = self._setup_self_term(
             '{"verdict": "ok", "subject": "数学", "meaning": "数の計算"}')
         await self.cog.on_message(msg)
         self.assertEqual(self.cog._judge_tasks, [])
