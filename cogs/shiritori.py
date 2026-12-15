@@ -19,8 +19,9 @@
   決める依頼は前回から30分以上あけて送る。
 - Botの出す用語はGroqではなく連携先Claudeがリレー経由で考える。
   10分返信がなければ出さない（Groqへのフォールバックなし）。
-  Bot自身の投稿はひらがなでも漢字でも判定する（漢字ならGroqが
-  読みを取ってから科目判定する）。
+  Bot自身の投稿もユーザー回答と同じく判定する。Groqは読みを
+  ひらがなに直すだけ、科目判定は連携先Claudeがリレー経由で行う。
+  Botの用語に好感度の減点はない（Botに好感度はない）。
 - 初回回答時にDMでボタン付きアンケート（文系／理系）を送る。
 - 重複チェックはJSONに保存し、バックアップにも保存する。
 - 毎日の好感度判定（21時・知人のMuse）はこのPRの対象外。
@@ -65,7 +66,6 @@ DECIDE_MIN_INTERVAL_MINUTES = 30
 # 返信はJSONのみ。判定が来ないときは何もしない（タイムアウトなし）。
 JUDGE_KIND = "shiritori_judge"
 JUDGE_POLL_SECONDS = 20
-JUDGING_PLACEHOLDER_TEXT = "🤔 判定中…"
 
 # Botの自発投稿は連携先Claudeが決める。Botは「出すかどうか」をリレーで
 # 聞くだけで、用語は連携先Claudeが返す（Groqは使わない）。
@@ -136,39 +136,6 @@ def field_of(subject: str | None) -> str | None:
     return SUBJECT_FIELD.get(subject.strip())
 
 
-def build_judge_prompt(term: str) -> str:
-    """Groqへ送る漢字変換＋科目判定のプロンプト。短くし、JSONだけ返させる。"""
-    return (
-        "次のひらがな・カタカナの用語を漢字（英語の場合は元の表記）に直し、"
-        "学校の科目を判定してください。\n"
-        f"用語: {term}\n"
-        "理科か社会にカタカナ用語としてある場合は、その科目を優先してください。\n"
-        "科目は次の中から選んでください: 国語・社会・地理・歴史・公民・"
-        "数学・理科・物理・化学・生物・地学・英語。\n"
-        "判定が難しいときは subjects に可能性のある科目を複数入れてください。\n"
-        '出力はJSONのみ: {"kanji": "漢字", "subject": "科目", "subjects": ["科目", ...]}'
-    )
-
-
-def parse_judge_response(text: str) -> dict:
-    """Groq応答JSONを {kanji, subject, subjects} にする。不正なら空 dict。"""
-    m = re.search(r"\{.*\}", text or "", re.DOTALL)
-    if not m:
-        return {}
-    try:
-        data = json.loads(m.group(0))
-    except ValueError:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    kanji = str(data.get("kanji") or "").strip()
-    subject = str(data.get("subject") or "").strip()
-    subjects = [str(s).strip() for s in (data.get("subjects") or []) if str(s).strip()]
-    if subject and subject not in subjects:
-        subjects.insert(0, subject)
-    return {"kanji": kanji, "subject": subject, "subjects": subjects}
-
-
 def build_reading_prompt(term: str) -> str:
     """Groqへ送る読み変換のプロンプト。短くし、JSONだけ返させる。
 
@@ -201,11 +168,21 @@ def parse_reading_response(text: str) -> dict:
 
 
 def build_judge_task_content(term: str, reading: str,
-                             field: str | None) -> str:
-    """連携先Claudeへの科目判定の依頼文。返信はJSONのみと指定する。"""
-    field_text = field or "未回答"
+                             field: str | None, *, is_bot: bool = False) -> str:
+    """連携先Claudeへの科目判定の依頼文。返信はJSONのみと指定する。
+
+    Bot自身の用語の場合は is_bot=True。Botには文系／理系の区別が
+    ないことを依頼文に明記する。
+    """
+    if is_bot:
+        field_text = "Bot（文系／理系の区別なし）"
+        who = "これはBot自身の用語です（ユーザーの回答ではありません）。\n"
+    else:
+        field_text = field or "未回答"
+        who = ""
     return (
         "分野限定しりとりで、用語の科目判定をしてください。\n"
+        + who +
         f"用語: {term}\n"
         f"読み: {reading}\n"
         f"送った人の分野: {field_text}（文系の人は理系科目、理系の人は文系科目の用語だけを出すルールです）\n"
@@ -350,6 +327,22 @@ def format_judged_with_meaning(kanji: str, subject: str, meaning: str,
     return "\n".join(lines)
 
 
+def format_judging(kanji: str, next_kana: str,
+                   ended_with_n: bool = False, prev_kana: str = "") -> str:
+    """判定中の目印メッセージ。判定結果と同じ形で、科目と意味だけ「判定中」。
+
+    okの判定が来たら、このメッセージを編集して科目と意味を埋める
+    （次は「う」からの部分は変わらない）。
+    """
+    lines = [f"## {kanji}", "科目：判定中"]
+    if ended_with_n:
+        lines.append(f"「ん」で終わるので、1つ前の「{prev_kana}」から続けます")
+    lines.append("意味：判定中")
+    lines.append("")
+    lines.append(f"# 次は「{next_kana}」から")
+    return "\n".join(lines)
+
+
 def format_ng(reading: str, reason: str) -> str:
     """判定でダメだった場合のメッセージ（新規投稿）。"""
     reason = reason or "不適切な言葉です"
@@ -358,13 +351,6 @@ def format_ng(reading: str, reason: str) -> str:
 
 def format_no_reading() -> str:
     return "❌ 読みが取れませんでした。漢字か英語で送ってください"
-
-
-def format_unknown(term: str, kanji: str, subjects: list[str]) -> str:
-    shown = kanji or term
-    candidates = "／".join(subjects) if subjects else "不明"
-    return (f"❓ 科目がはっきりしません\n"
-            f"「{term} → {shown}」の可能性：{candidates}")
 
 
 def format_duplicate(first_date: str, next_kana: str) -> str:
@@ -579,10 +565,11 @@ class Shiritori(commands.Cog):
     # ---------- Groq ----------
 
     async def _groq_json(self, prompt: str,
-                         parser=parse_judge_response) -> dict:
+                         parser=parse_reading_response) -> dict:
         """Groqに短いJSON返答を求める。429は retry-after を待って再試行。
 
-        parser で応答の読み方を変える（読み変換は parse_reading_response）。
+        v0.3ではGroqは読み変換だけを担当する（既定の parser は
+        parse_reading_response）。
         """
         if not self.api_key:
             return {}
@@ -754,17 +741,24 @@ class Shiritori(commands.Cog):
     # ---------- ユーザー回答の科目判定（連携先Claude） ----------
 
     async def _request_judgement(self, user_message, placeholder,
-                                 term: str, reading: str, next_kana: str):
-        """ユーザー回答の科目判定を連携先Claudeにリレーで依頼する。
+                                 term: str, reading: str, next_kana: str,
+                                 *, by_bot: bool = False):
+        """回答の科目判定を連携先Claudeにリレーで依頼する。
 
+        ユーザー回答とBot自身の用語で共通。Bot自身の用語の場合は
+        by_bot=True（分野は「Bot」で、文系／理系の区別なし）。
         判定の待ち受けは _watch_judgement が行う。リレー無効・依頼失敗の
         ときは何もしない（目印メッセージはそのまま残る）。
         """
         relay = self._relay_cog()
         if relay is None or not relay.enabled:
             return
-        field = self.store.field_of_user(user_message.author.id)
-        content = build_judge_task_content(term, reading, field)
+        if by_bot:
+            content = build_judge_task_content(term, reading, "Bot",
+                                               is_bot=True)
+        else:
+            field = self.store.field_of_user(user_message.author.id)
+            content = build_judge_task_content(term, reading, field)
         try:
             ok = await relay.enqueue_task(placeholder, JUDGE_KIND, content,
                                           author="しりとり")
@@ -775,15 +769,18 @@ class Shiritori(commands.Cog):
             return
         task = asyncio.create_task(self._watch_judgement(
             user_message.channel, placeholder, user_message,
-            term, reading, next_kana))
+            term, reading, next_kana, by_bot=by_bot))
         self._judge_tasks.append(task)
 
     async def _watch_judgement(self, channel, placeholder, user_message,
-                               term: str, reading: str, next_kana: str):
+                               term: str, reading: str, next_kana: str,
+                               *, by_bot: bool = False):
         """連携先Claudeの科目判定の返信を待つ。
 
         ok なら目印メッセージを編集して判定結果（意味つき）を出し、✅ を付ける。
-        ng なら目印を消し、❌ のメッセージを新たに送って21時の減点に記録する。
+        ng なら目印を消し、❌ のメッセージを新たに送る。ユーザー回答の
+        ときは21時の減点に記録するが、Bot自身の用語のときは減点しない
+        （Botに好感度はない）。用語は重複チェックの記録に残したまま。
         判定が来ないときは何もしない（タイムアウト・Groqへの代替なし）。
         無言・不正な返信のときも何もしない（目印はそのまま残る）。
         """
@@ -829,8 +826,9 @@ class Shiritori(commands.Cog):
                     return
                 if judged["verdict"] == "ng":
                     reason = judged.get("reason", "")
-                    self.store.record_penalty(
-                        user_message.author.id, reading, reason)
+                    if not by_bot:
+                        self.store.record_penalty(
+                            user_message.author.id, reading, reason)
                     await self._delete_quietly(placeholder)
                     try:
                         await user_message.reply(
@@ -892,7 +890,8 @@ class Shiritori(commands.Cog):
         if message.channel.id != CHANNEL_ID:
             return
         # 自分（Bot）名義の用語が投稿された場合も、ユーザーの回答と
-        # 同じく読みを決め、漢字化・科目判定して記録する（手動投稿分も含む）。
+        # 同じ流れで受付ける（読みを決め、仮記録して科目判定を
+        # 連携先Claudeにリレーで依頼する。手動投稿分も含む）。
         # 判定結果・エラー・考え中表示など、Botの出力そのものは対象外なので、
         # 判定の返信でループすることはない。
         # 他のBotの投稿は従来どおり無視する。
@@ -916,10 +915,13 @@ class Shiritori(commands.Cog):
             await self._handle_user_answer(message, text)
 
     async def _handle_self_term(self, message: discord.Message, text: str):
-        """Bot自身の用語（ひらがな・漢字・英語）の判定。
+        """Bot自身の用語（ひらがな・漢字・英語）の受付。
 
-        漢字・英語ならGroqで読みを取ってから、従来通りGroqで漢字化・
-        科目判定する。判定・記録したら終わり（アンケートも依頼もしない）。
+        ユーザー回答と同じ流れ。Groqは読みをひらがなに直すだけ。
+        読みで末尾・重複をチェックし、通れば仮に記録して判定を
+        待たずにしりとりを続ける。科目判定は連携先Claudeにリレーで
+        依頼し、結果が出たら目印を編集する。判定でダメでも減点は
+        しない（Botに好感度はない）。アンケートはしない。
         """
         # 読みを決める（かな入力ならそのまま、漢字・英語ならGroqで読む）
         if is_kana_only(text):
@@ -952,29 +954,29 @@ class Shiritori(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none())
             return
 
-        # Groqで漢字変換＋科目判定
-        judged = await self._groq_json(build_judge_prompt(reading))
-        kanji = judged.get("kanji") or text
-        subject = judged.get("subject") or ""
-        subjects = judged.get("subjects") or []
         next_kana = effective_last_kana(reading)
         ended_with_n = normalize_term(reading).endswith("ん")
 
+        # 仮に記録する（科目は判定が出たら update_word_subject で入れる）。
+        # しりとりは判定を待たずにここから続く。
         await self._react(message, "✅")
-        if not subject:
-            # 判定失敗：可能性のある科目を複数挙げる
-            await message.reply(format_unknown(reading, kanji, subjects),
-                                mention_author=False,
-                                allowed_mentions=discord.AllowedMentions.none())
-        else:
-            await message.reply(
-                format_judged(kanji, subject, next_kana,
-                              ended_with_n=ended_with_n,
-                              prev_kana=normalize_term(reading)[-2] if ended_with_n else ""),
+        self.store.record_word(reading, text, "", message.author.id,
+                               by_bot=True)
+
+        # 判定中の目印メッセージを出し、連携先Claudeに科目判定を依頼する。
+        # 目印は判定結果と同じ形で、科目と意味だけ「判定中」。
+        # リレー無効・依頼失敗のときは何もしない（目印はそのまま残る）。
+        try:
+            placeholder = await message.reply(
+                format_judging(text, next_kana, ended_with_n=ended_with_n,
+                               prev_kana=normalize_term(reading)[-2] if ended_with_n else ""),
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none())
-        self.store.record_word(reading, kanji, subject, message.author.id,
-                               by_bot=True)
+        except discord.HTTPException:
+            placeholder = None
+        if placeholder is not None:
+            await self._request_judgement(message, placeholder, text,
+                                          reading, next_kana, by_bot=True)
 
     async def _handle_user_answer(self, message: discord.Message, text: str):
         """ユーザー回答の受付（v0.3）。
@@ -1015,6 +1017,7 @@ class Shiritori(commands.Cog):
             return
 
         next_kana = effective_last_kana(reading)
+        ended_with_n = normalize_term(reading).endswith("ん")
 
         # 仮に記録する（科目は判定が出たら update_word_subject で入れる）。
         # しりとりは判定を待たずにここから続く。
@@ -1022,10 +1025,13 @@ class Shiritori(commands.Cog):
         self.store.record_word(reading, text, "", message.author.id)
 
         # 判定中の目印メッセージを出し、連携先Claudeに科目判定を依頼する。
+        # 目印は判定結果と同じ形で、科目と意味だけ「判定中」。
         # リレー無効・依頼失敗のときは何もしない（目印はそのまま残る）。
         try:
             placeholder = await message.reply(
-                JUDGING_PLACEHOLDER_TEXT, mention_author=False,
+                format_judging(text, next_kana, ended_with_n=ended_with_n,
+                               prev_kana=normalize_term(reading)[-2] if ended_with_n else ""),
+                mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             placeholder = None
