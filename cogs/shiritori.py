@@ -10,6 +10,8 @@
   判定がダメなら ❌ のメッセージを送り直し、21時の好感度減点に記録する。
   判定が来ないときは何もしない（タイムアウト・Groqへの代替なし）。
 - んで終わる語と長音ーで終わる語は1つ前の文字から続ける。
+  小書き仮名（ゃ・ゅ・ょ・っ等）で終わる語は、対応する大文字
+  （や・ゆ・よ・つ等）から続ける。
   重複は日付を超えても不可。
   前の語の末尾と合わない・読みが取れない場合はエラー。
 - 通った回答に ✅、エラーに ❌ のリアクションを付ける。
@@ -113,6 +115,10 @@ def normalize_term(text: str) -> str:
     return kata_to_hira("".join((text or "").split()))
 
 
+SMALL_KANA_TO_LARGE = str.maketrans(
+    "ぁぃぅぇぉっゃゅょゎ", "あいうえおつやゆよわ")
+
+
 def effective_last_kana(term: str) -> str:
     """しりとりのつなぎに使う末尾の文字。
 
@@ -120,13 +126,16 @@ def effective_last_kana(term: str) -> str:
     （例: こんぴゅーたー -> た、すきー -> き）。
     末尾にん・ーが連続する場合は、実在の文字に届くまで遡る。
     語全体がん・ーだけの場合はそのまま返す。
+    小書き仮名で終わる語は、対応する大文字から続ける
+    （例: うじのちょうじゃ -> や。次に「ゃ」から始まる語は
+    存在しないため、そのまま要求すると続けられなくなる）。
     """
     t = normalize_term(term)
     if not t:
         return ""
     while len(t) >= 2 and t[-1] in "んー":
         t = t[:-1]
-    return t[-1]
+    return t[-1].translate(SMALL_KANA_TO_LARGE)
 
 
 def expected_start(last_term: str | None) -> str | None:

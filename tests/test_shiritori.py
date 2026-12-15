@@ -70,12 +70,19 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(effective_last_kana("せんたーー"), "た")
         self.assertEqual(effective_last_kana("さんー"), "さ")
         self.assertEqual(effective_last_kana("ーー"), "ー")
+        # 小書き仮名で終わる語は対応する大文字から続ける
+        self.assertEqual(effective_last_kana("うじのちょうじゃ"), "や")
+        self.assertEqual(effective_last_kana("きんぎょ"), "よ")
+        self.assertEqual(effective_last_kana("あっ"), "つ")
+        self.assertEqual(effective_last_kana("きゃー"), "や")  # ーの直前が小書き
+        self.assertEqual(effective_last_kana("シャ"), "や")  # カタカナも同様
 
     def test_expected_start(self):
         self.assertIsNone(expected_start(None))
         self.assertEqual(expected_start("うみ"), "み")
         self.assertEqual(expected_start("さん"), "さ")
         self.assertEqual(expected_start("こんぴゅーたー"), "た")
+        self.assertEqual(expected_start("うじのちょうじゃ"), "や")
 
 
 class JudgeTests(unittest.TestCase):
