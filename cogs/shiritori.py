@@ -639,6 +639,55 @@ class ShiritoriStore:
         })
         self.save()
 
+    def correct_ng(self, term: str, reading: str, subject: str,
+                   user_id: int, *, now: datetime | None = None) -> dict:
+        """ng判定へのチャレンジが認められた用語を是正する。
+
+        仮記録済みの words の表記・科目・回答者を正しい値へ更新し
+        （無ければ作る。既存の date は保持する）、daily の通常記録の
+        科目・文理も更新して、同じ用語の penalty 記録（全日付分）を
+        取り消す。あわせて last_term をこの用語の読みへ上書きする。
+        チャレンジの再確認中にしりとりが先へ進んでいても、割り込み
+        投稿で示す次の開始文字と Bot 内部の開始文字を一致させるため
+        で、last_by_bot は False、last_activity は現在時刻にする。
+        削除した penalty 件数と次の開始文字を返す。
+        """
+        now = now or datetime.now(JST)
+        key = normalize_term(reading)
+        # daily の記録は読みで入っているが、表記で入っていた分も拾う
+        keys = {key, normalize_term(term)} - {""}
+        words = self.data.setdefault("words", {})
+        entry = words.get(key)
+        if entry is None:
+            entry = {"date": now.strftime("%m/%d")}
+            words[key] = entry
+        entry["kanji"] = term
+        entry["subject"] = subject
+        entry["user_id"] = user_id
+        entry.setdefault("date", now.strftime("%m/%d"))
+        removed = 0
+        for day_entries in (self.data.get("daily") or {}).values():
+            entries = day_entries.get(str(user_id))
+            if not entries:
+                continue
+            kept = []
+            for e in entries:
+                if normalize_term(e.get("term", "")) not in keys:
+                    kept.append(e)
+                elif e.get("penalty"):
+                    removed += 1
+                else:
+                    e["subject"] = subject
+                    e["field"] = field_of(subject) or ""
+                    kept.append(e)
+            day_entries[str(user_id)] = kept
+        self.data["last_term"] = key
+        self.data["last_by_bot"] = False
+        self.data["last_activity"] = now.isoformat()
+        self.save()
+        return {"removed_penalties": removed,
+                "next_kana": effective_last_kana(key)}
+
     def set_field(self, user_id: int, field: str):
         self.data["users"][str(user_id)] = {"field": field, "surveyed": True}
         self.save()

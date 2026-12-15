@@ -35,6 +35,14 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
                              整数で±20まで（クイズの±20と同幅）。対象は
                              サーバーメンバーのみでBotは対象外。履歴に
                              理由を残すだけで、チャンネルへは投稿しない
+  POST /relay/shiritori-correct {term, reading, subject, user_id}
+                             分野限定しりとりの ng 判定へのチャレンジが
+                             認められた用語の是正。words・daily の科目を
+                             更新し、同じ用語の penalty 記録を取り消して、
+                             last_term をその用語の読みへ上書きする
+                             （割り込み投稿で次の開始文字を変えるため）。
+                             {ok, next_kana, removed_penalties} を返し、
+                             チャンネルへは投稿しない
   POST /relay/quiz/register  {guild_id, channel_id, message_id, question_id,
                              choices, correct_label, role_id, expires_at?,
                              dm_text?}
@@ -142,6 +150,9 @@ QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
 QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
 AFFINITY_AUTO_MAX_AMOUNT = 20  # 自発的好感度増減の1回上限（affinity.RELAY_AUTO_MAX_AMOUNTと揃える）
 AFFINITY_AUTO_REASON_MAX_CHARS = 200
+SHIRITORI_CORRECT_TERM_MAX_CHARS = 100     # /relay/shiritori-correct の用語表記の上限
+SHIRITORI_CORRECT_READING_MAX_CHARS = 100  # 同・読みの上限
+SHIRITORI_CORRECT_SUBJECT_MAX_CHARS = 50   # 同・科目名の上限
 QUIZ_DM_TEXT_MAX_CHARS = 8000  # 回答後DM（答え・スクリプト・解説）の上限。2000字ごとに分割送信
 # 個人別の好感度上書き（user_id: (正解時, 不正解時)）。ロール判定より優先する。
 # こんにゃく（管理者指定、2026-12-09）: 正解+55000000 / 不正解-55500000
@@ -214,6 +225,34 @@ def parse_affinity_adjust_payload(body) -> dict:
     if len(reason) > AFFINITY_AUTO_REASON_MAX_CHARS:
         raise ValueError("reason is too long")
     return {"user_id": int(user_id), "amount": amount, "reason": reason}
+
+
+def parse_shiritori_correct_payload(body) -> dict:
+    """`POST /relay/shiritori-correct` の本文を検証して正規化する。
+
+    不正な場合は ValueError（メッセージはそのままエラー応答に使う）。
+    """
+    if not isinstance(body, dict):
+        raise ValueError("json body is required")
+    parsed = {}
+    for name, max_chars in (
+            ("term", SHIRITORI_CORRECT_TERM_MAX_CHARS),
+            ("reading", SHIRITORI_CORRECT_READING_MAX_CHARS),
+            ("subject", SHIRITORI_CORRECT_SUBJECT_MAX_CHARS)):
+        value = body.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} is required")
+        value = value.strip()
+        if len(value) > max_chars:
+            raise ValueError(f"{name} is too long")
+        parsed[name] = value
+    user_id = body.get("user_id")
+    if isinstance(user_id, int) and not isinstance(user_id, bool):
+        user_id = str(user_id)
+    if not isinstance(user_id, str) or not user_id.isdigit():
+        raise ValueError("user_id is required")
+    parsed["user_id"] = int(user_id)
+    return parsed
 
 
 def kyote_attachment_payload(index: int, *, filename: str, url: str, size: int,
@@ -1197,6 +1236,8 @@ class RelayBridge(commands.Cog):
             app.router.add_post("/relay/ops", self._handle_ops)
             app.router.add_post("/relay/affinity-adjust",
                                 self._handle_affinity_adjust)
+            app.router.add_post("/relay/shiritori-correct",
+                                self._handle_shiritori_correct)
             app.router.add_post("/relay/quiz/register", self._handle_quiz_register)
             app.router.add_post("/tts/enqueue", self._handle_tts_enqueue)
         if self.tts_key:
@@ -1541,6 +1582,32 @@ class RelayBridge(commands.Cog):
             "amount": parsed["amount"],
             "before": before,
             "after": after,
+        })
+
+    async def _handle_shiritori_correct(self, request: web.Request) -> web.Response:
+        """ng判定チャレンジ成功時の是正（投稿はしない）。
+
+        是正そのものは Shiritori Cog の store に任せ、ここでは認証と
+        入力検証だけを行う。割り込み投稿は連携先が別途行う。
+        """
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        try:
+            parsed = parse_shiritori_correct_payload(body)
+        except ValueError as error:
+            return web.json_response({"error": str(error)}, status=400)
+        shiritori = self.bot.get_cog("Shiritori")
+        store = getattr(shiritori, "store", None)
+        if store is None or not hasattr(store, "correct_ng"):
+            return web.json_response(
+                {"error": "shiritori is unavailable"}, status=503)
+        result = store.correct_ng(parsed["term"], parsed["reading"],
+                                  parsed["subject"], parsed["user_id"])
+        return web.json_response({
+            "ok": True,
+            "next_kana": result["next_kana"],
+            "removed_penalties": result["removed_penalties"],
         })
 
     async def _handle_quiz_register(self, request: web.Request) -> web.Response:

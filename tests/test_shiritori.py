@@ -484,6 +484,69 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(store.correct_word_reading("さんすう", "さんすう", 42))
         self.assertFalse(store.correct_word_reading("", "さんすう", 42))
 
+    def test_correct_ng_overwrites_last_term_and_removes_penalty(self):
+        # ng判定の後にしりとりが先へ進んでいても、チャレンジ成功で
+        # 直前の用語がその用語へ戻り、次の開始文字が末尾になる
+        store = ShiritoriStore(self.path, self.backup)
+        store.record_word("さんすう", "算数", "", 42,
+                          now=datetime(2026, 12, 10, 12, 0, tzinfo=JST))
+        store.record_penalty(42, "さんすう", "受験に出てこない言葉です",
+                             now=datetime(2026, 12, 10, 12, 1, tzinfo=JST))
+        # 再確認中に別の回答で先へ進んだ状態
+        store.record_word("うみ", "海", "", 43,
+                          now=datetime(2026, 12, 10, 12, 2, tzinfo=JST))
+        store.data["last_by_bot"] = True
+        result = store.correct_ng(
+            "算数", "さんすう", "数学", 42,
+            now=datetime(2026, 12, 10, 12, 3, tzinfo=JST))
+        self.assertEqual(result, {"removed_penalties": 1, "next_kana": "う"})
+        self.assertEqual(store.data["last_term"], "さんすう")
+        self.assertFalse(store.data["last_by_bot"])
+        self.assertEqual(store.data["last_activity"],
+                         "2026-12-10T12:03:00+09:00")
+        entry = store.data["words"]["さんすう"]
+        self.assertEqual(entry["kanji"], "算数")
+        self.assertEqual(entry["subject"], "数学")
+        self.assertEqual(entry["user_id"], 42)
+        self.assertEqual(entry["date"], "12/10")  # 仮記録の日付を保持
+        summary = store.daily_summary("2026-12-10")
+        self.assertEqual(summary["42"]["penalties"], [])
+        self.assertEqual(summary["42"]["subjects"], ["数学"])
+        self.assertEqual(summary["42"]["terms"], ["さんすう"])
+        # 保存され、再読み込みでも是正が残る
+        reloaded = ShiritoriStore(self.path, self.backup)
+        self.assertEqual(reloaded.data["last_term"], "さんすう")
+        self.assertEqual(reloaded.daily_summary("2026-12-10")["42"]["penalties"],
+                         [])
+
+    def test_correct_ng_creates_word_and_removes_penalties_all_days(self):
+        # 仮記録が無い用語でも作られ、penalty は全日付分が消える。
+        # 他の用語・他のユーザーの penalty は残る
+        store = ShiritoriStore(self.path, self.backup)
+        store.record_penalty(42, "さんすう", "理由1",
+                             now=datetime(2026, 12, 9, 12, 0, tzinfo=JST))
+        store.record_penalty(42, "さんすう", "理由2",
+                             now=datetime(2026, 12, 10, 12, 0, tzinfo=JST))
+        store.record_penalty(42, "うみ", "理由3",
+                             now=datetime(2026, 12, 10, 12, 0, tzinfo=JST))
+        store.record_penalty(43, "さんすう", "理由4",
+                             now=datetime(2026, 12, 10, 12, 0, tzinfo=JST))
+        result = store.correct_ng(
+            "算数", "サンスウ", "数学", 42,
+            now=datetime(2026, 12, 10, 12, 5, tzinfo=JST))
+        self.assertEqual(result, {"removed_penalties": 2, "next_kana": "う"})
+        entry = store.data["words"]["さんすう"]
+        self.assertEqual(entry, {"kanji": "算数", "subject": "数学",
+                                 "date": "12/10", "user_id": 42})
+        self.assertEqual(store.data["last_term"], "さんすう")
+        summary = store.daily_summary("2026-12-10")
+        self.assertEqual([p["term"] for p in summary["42"]["penalties"]],
+                         ["うみ"])
+        self.assertEqual([p["term"] for p in summary["43"]["penalties"]],
+                         ["さんすう"])
+        self.assertEqual(store.daily_summary("2026-12-09")["42"]["penalties"],
+                         [])
+
 
 def fake_bot():
     return SimpleNamespace(config={}, user=SimpleNamespace(id=1))
