@@ -360,7 +360,8 @@ class FormatTests(unittest.TestCase):
     def test_ng(self):
         self.assertEqual(
             format_ng("さんすう", "受験に出てこない言葉です"),
-            "❌ 「さんすう」\n理由：受験に出てこない言葉です")
+            "❌ 「さんすう」\n理由：受験に出てこない言葉です\n"
+            "-# このメッセージにチャレンジと返信して意図しない間違いを告発する")
 
     def test_no_reading(self):
         self.assertEqual(
