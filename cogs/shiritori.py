@@ -90,6 +90,20 @@ HIRAGANA_RE = re.compile(r"^[\u3040-\u309fー]+$")
 KATAKANA_RE = re.compile(r"^[\u30a0-\u30ffー]+$")
 
 
+# ダウト／チャレンジの返信は用語回答ではないので判定対象から外す。
+# 形は厳密に合わせる：「ダウト」だけ（前後の空白・句読点程度は可）、
+# 「チャレンジ」だけ、または「チャレンジ：理由」（コロンは全角・半角）。
+# 「ダウトだと思う」「チャレンジしたい」のような文は対象外にしない。
+DOUBT_RE = re.compile(r"^ダウト[\s。．.!！?？]*$")
+CHALLENGE_RE = re.compile(r"^チャレンジ(?:[:：].*|[\s。．.!！?？]*)$", re.DOTALL)
+
+
+def is_doubt_or_challenge(text: str) -> bool:
+    """ダウト／チャレンジの返信なら True（用語判定の対象外）。"""
+    t = (text or "").strip()
+    return bool(DOUBT_RE.match(t) or CHALLENGE_RE.match(t))
+
+
 def is_kana_only(text: str) -> bool:
     """ひらがなだけ、またはカタカナだけ（長音ー可）なら True。混在・他文字は False。"""
     t = (text or "").strip()
@@ -1104,6 +1118,9 @@ class Shiritori(commands.Cog):
             return  # Botコマンドはしりとりの回答ではない
         text = (message.content or "").strip()
         if not text:
+            return
+        # ダウト／チャレンジの返信は用語回答ではないので判定しない
+        if is_doubt_or_challenge(text):
             return
         # ハイフン・ハッシュを含む回答は回答として見なさず無視する
         if any(c in text for c in ("-", "#", "－", "＃")):
