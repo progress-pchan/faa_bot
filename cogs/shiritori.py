@@ -462,9 +462,14 @@ def format_judging(kanji: str, next_kana: str,
 
 
 def format_ng(reading: str, reason: str) -> str:
-    """判定でダメだった場合のメッセージ（新規投稿）。"""
+    """判定でダメだった場合のメッセージ（新規投稿）。
+
+    チャレンジルール：意図しない間違い（誤判定）を告発できるよう、
+    一番最後にチャレンジ案内の行を入れる。
+    """
     reason = reason or "不適切な言葉です"
-    return f"❌ 「{reading}」\n理由：{reason}"
+    return (f"❌ 「{reading}」\n理由：{reason}\n"
+            "-# このメッセージにチャレンジと返信して意図しない間違いを告発する")
 
 
 def format_no_reading() -> str:
