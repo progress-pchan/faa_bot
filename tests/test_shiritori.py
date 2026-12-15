@@ -494,6 +494,16 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         msg.add_reaction.assert_not_awaited()
         self.cog._groq_json.assert_not_awaited()
 
+    async def test_hyphen_or_hash_ignored(self):
+        # ハイフン・ハッシュを含む回答は回答として見なさず無視する
+        for content in ("well-known", "#算数", "算数-テスト"):
+            msg = fake_message(content)
+            await self.cog.on_message(msg)
+            msg.reply.assert_not_awaited()
+            msg.add_reaction.assert_not_awaited()
+            self.assertFalse(self.cog.store.is_duplicate(content))
+        self.cog._groq_json.assert_not_awaited()
+
     async def test_other_bot_ignored(self):
         msg = fake_message("さんすう", author_id=999)
         msg.author.bot = True
