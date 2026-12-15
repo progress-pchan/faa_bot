@@ -60,11 +60,21 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(effective_last_kana("さん"), "さ")  # んは1つ前の文字
         self.assertEqual(effective_last_kana("ほん"), "ほ")
         self.assertEqual(effective_last_kana("ん"), "ん")  # 1文字だけならそのまま
+        # 長音ーで終わる語は直前の文字から続ける
+        self.assertEqual(effective_last_kana("こんぴゅーたー"), "た")
+        self.assertEqual(effective_last_kana("すきー"), "き")
+        self.assertEqual(effective_last_kana("コンピューター"), "た")
+        self.assertEqual(effective_last_kana("ー"), "ー")  # 1文字だけならそのまま
+        # ん・ーの連続は実在の文字まで遡る
+        self.assertEqual(effective_last_kana("せんたーー"), "た")
+        self.assertEqual(effective_last_kana("さんー"), "さ")
+        self.assertEqual(effective_last_kana("ーー"), "ー")
 
     def test_expected_start(self):
         self.assertIsNone(expected_start(None))
         self.assertEqual(expected_start("うみ"), "み")
         self.assertEqual(expected_start("さん"), "さ")
+        self.assertEqual(expected_start("こんぴゅーたー"), "た")
 
 
 class JudgeTests(unittest.TestCase):
