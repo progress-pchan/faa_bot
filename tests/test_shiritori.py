@@ -22,7 +22,8 @@ from cogs.shiritori import (BOT_DECIDE_KIND, JUDGE_KIND, Shiritori,
                             format_judged, format_judged_with_meaning,
                             format_judging, format_mismatch, format_ng,
                             format_no_reading, format_not_kana, is_bot_output,
-                            is_kana_only, kata_to_hira, normalize_term,
+                            is_doubt_or_challenge, is_kana_only, kata_to_hira,
+                            normalize_term,
                             parse_bot_turn_reply, parse_judge_reply,
                             parse_reading_response)
 
@@ -735,6 +736,41 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
             msg.add_reaction.assert_not_awaited()
             self.assertFalse(self.cog.store.is_duplicate(content))
         self.cog._groq_json.assert_not_awaited()
+
+    async def test_doubt_reply_ignored(self):
+        # ダウトの返信は用語回答として判定しない
+        for content in ("ダウト", " ダウト ", "ダウト。", "ダウト！"):
+            msg = fake_message(content)
+            await self.cog.on_message(msg)
+            msg.reply.assert_not_awaited()
+            msg.add_reaction.assert_not_awaited()
+        self.cog._groq_json.assert_not_awaited()
+        self.assertEqual(self.cog.store.data.get("words", {}), {})
+
+    async def test_challenge_reply_ignored(self):
+        # チャレンジの返信は用語回答として判定しない
+        for content in ("チャレンジ", "チャレンジ：意味が違う",
+                        "チャレンジ:理由です", "チャレンジ："):
+            msg = fake_message(content)
+            await self.cog.on_message(msg)
+            msg.reply.assert_not_awaited()
+            msg.add_reaction.assert_not_awaited()
+        self.cog._groq_json.assert_not_awaited()
+        self.assertEqual(self.cog.store.data.get("words", {}), {})
+
+    def test_is_doubt_or_challenge_strict(self):
+        # 似た文は対象外にしない（従来どおり用語として判定される）
+        self.assertTrue(is_doubt_or_challenge("ダウト"))
+        self.assertTrue(is_doubt_or_challenge("チャレンジ：理由"))
+        self.assertFalse(is_doubt_or_challenge("ダウトだと思う"))
+        self.assertFalse(is_doubt_or_challenge("チャレンジしたい"))
+        self.assertFalse(is_doubt_or_challenge("算数"))
+
+    async def test_similar_sentence_still_judged(self):
+        # 「チャレンジしたい」は用語回答として従来どおり判定される
+        msg = fake_message("チャレンジしたい")
+        await self.cog.on_message(msg)
+        msg.add_reaction.assert_awaited()
 
     async def test_other_bot_ignored(self):
         msg = fake_message("さんすう", author_id=999)
