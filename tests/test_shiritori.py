@@ -474,6 +474,37 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         msg.add_reaction.assert_awaited_with("❌")
         self.assertIn("すでに出ています", msg.reply.await_args.args[0])
 
+    async def test_concurrent_answers_only_one_accepted(self):
+        # 同時に来た2回答は、片方だけが通る。もう片方は末尾不一致になる。
+        await self.cog.on_message(fake_message("算数"))
+        msg1 = fake_message("うみ", author_id=42)
+        msg2 = fake_message("うし", author_id=43)
+        await asyncio.gather(self.cog.on_message(msg1),
+                             self.cog.on_message(msg2))
+        reactions = [msg1.add_reaction.await_args.args[0],
+                     msg2.add_reaction.await_args.args[0]]
+        self.assertEqual(sorted(reactions), ["✅", "❌"])
+        self.assertIn(self.cog.store.data["last_term"], ("うみ", "うし"))
+        rejected = msg1 if reactions[0] == "❌" else msg2
+        self.assertIn("前の語の末尾と合いません",
+                      rejected.reply.await_args.args[0])
+
+    async def test_concurrent_same_word_only_one_accepted(self):
+        # 同じ言葉を同時に送っても、片方だけが通り、もう片方は重複エラー。
+        # 「うみう」は最初と最後が同じ「う」なので、2回目は末尾チェックを
+        # 通って重複チェックに届く。
+        await self.cog.on_message(fake_message("算数"))
+        msg1 = fake_message("うみう", author_id=42)
+        msg2 = fake_message("うみう", author_id=43)
+        await asyncio.gather(self.cog.on_message(msg1),
+                             self.cog.on_message(msg2))
+        reactions = [msg1.add_reaction.await_args.args[0],
+                     msg2.add_reaction.await_args.args[0]]
+        self.assertEqual(sorted(reactions), ["✅", "❌"])
+        self.assertEqual(self.cog.store.data["last_term"], "うみう")
+        rejected = msg1 if reactions[0] == "❌" else msg2
+        self.assertIn("すでに出ています", rejected.reply.await_args.args[0])
+
     async def test_survey_dm_on_first_answer(self):
         msg = fake_message("算数")
         await self.cog.on_message(msg)

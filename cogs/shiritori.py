@@ -596,6 +596,9 @@ class Shiritori(commands.Cog):
         self._bot_turn_task: asyncio.Task | None = None
         self._last_decide_request: datetime | None = None
         self._judge_tasks: list[asyncio.Task] = []
+        # 同時回答の競合を防ぐロック。チェック→記録→目印までを
+        # 1つの回答ずつ直列化する（読みの解決はロックの外）。
+        self._answer_lock = asyncio.Lock()
 
     async def cog_load(self):
         self.session = aiohttp.ClientSession(
@@ -1006,44 +1009,47 @@ class Shiritori(commands.Cog):
                                 allowed_mentions=discord.AllowedMentions.none())
             return
 
-        # 前の語の末尾と合わなければエラー
-        expected = expected_start(self.store.data.get("last_term"))
-        if expected is not None and normalize_term(reading)[0] != expected:
-            await self._react(message, "❌")
-            await message.reply(format_mismatch(expected), mention_author=False,
-                                allowed_mentions=discord.AllowedMentions.none())
-            return
+        # チェック→記録→目印までをロックで囲む。同時回答が同じ
+        # last_term でチェックを通るのを防ぐ。判定の依頼はロックの外。
+        placeholder = None
+        async with self._answer_lock:
+            # 前の語の末尾と合わなければエラー
+            expected = expected_start(self.store.data.get("last_term"))
+            if expected is not None and normalize_term(reading)[0] != expected:
+                await self._react(message, "❌")
+                await message.reply(format_mismatch(expected), mention_author=False,
+                                    allowed_mentions=discord.AllowedMentions.none())
+                return
 
-        # 重複はエラー
-        if self.store.is_duplicate(reading):
-            await self._react(message, "❌")
-            await message.reply(
-                format_duplicate(self.store.first_date(reading),
-                                 expected_start(self.store.data.get("last_term")) or ""),
-                mention_author=False,
-                allowed_mentions=discord.AllowedMentions.none())
-            return
+            # 重複はエラー
+            if self.store.is_duplicate(reading):
+                await self._react(message, "❌")
+                await message.reply(
+                    format_duplicate(self.store.first_date(reading),
+                                     expected_start(self.store.data.get("last_term")) or ""),
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none())
+                return
 
-        next_kana = effective_last_kana(reading)
-        ended_with_n = normalize_term(reading).endswith("ん")
+            next_kana = effective_last_kana(reading)
+            ended_with_n = normalize_term(reading).endswith("ん")
 
-        # 仮に記録する（科目は判定が出たら update_word_subject で入れる）。
-        # しりとりは判定を待たずにここから続く。
-        await self._react(message, "✅")
-        self.store.record_word(reading, text, "", message.author.id,
-                               by_bot=True)
+            # 仮に記録する（科目は判定が出たら update_word_subject で入れる）。
+            # しりとりは判定を待たずにここから続く。
+            await self._react(message, "✅")
+            self.store.record_word(reading, text, "", message.author.id,
+                                   by_bot=True)
 
-        # 判定中の目印メッセージを出し、連携先Claudeに科目判定を依頼する。
-        # 目印は判定結果と同じ形で、科目と意味だけ「判定中」。
-        # リレー無効・依頼失敗のときは何もしない（目印はそのまま残る）。
-        try:
-            placeholder = await message.reply(
-                format_judging(text, next_kana, ended_with_n=ended_with_n,
-                               prev_kana=normalize_term(reading)[-2] if ended_with_n else ""),
-                mention_author=False,
-                allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException:
-            placeholder = None
+            # 判定中の目印メッセージを出す。
+            # 目印は判定結果と同じ形で、科目と意味だけ「判定中」。
+            try:
+                placeholder = await message.reply(
+                    format_judging(text, next_kana, ended_with_n=ended_with_n,
+                                   prev_kana=normalize_term(reading)[-2] if ended_with_n else ""),
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                placeholder = None
         if placeholder is not None:
             await self._request_judgement(message, placeholder, text,
                                           reading, next_kana, by_bot=True)
@@ -1064,43 +1070,47 @@ class Shiritori(commands.Cog):
                                 allowed_mentions=discord.AllowedMentions.none())
             return
 
-        # 前の語の末尾と合わなければエラー
-        expected = expected_start(self.store.data.get("last_term"))
-        if expected is not None and normalize_term(reading)[0] != expected:
-            await self._react(message, "❌")
-            await message.reply(format_mismatch(expected), mention_author=False,
-                                allowed_mentions=discord.AllowedMentions.none())
-            return
+        # チェック→記録→目印までをロックで囲む。同時回答が同じ
+        # last_term でチェックを通るのを防ぐ。判定の依頼と
+        # アンケートはロックの外。
+        placeholder = None
+        async with self._answer_lock:
+            # 前の語の末尾と合わなければエラー
+            expected = expected_start(self.store.data.get("last_term"))
+            if expected is not None and normalize_term(reading)[0] != expected:
+                await self._react(message, "❌")
+                await message.reply(format_mismatch(expected), mention_author=False,
+                                    allowed_mentions=discord.AllowedMentions.none())
+                return
 
-        # 重複はエラー
-        if self.store.is_duplicate(reading):
-            await self._react(message, "❌")
-            await message.reply(
-                format_duplicate(self.store.first_date(reading),
-                                 expected_start(self.store.data.get("last_term")) or ""),
-                mention_author=False,
-                allowed_mentions=discord.AllowedMentions.none())
-            return
+            # 重複はエラー
+            if self.store.is_duplicate(reading):
+                await self._react(message, "❌")
+                await message.reply(
+                    format_duplicate(self.store.first_date(reading),
+                                     expected_start(self.store.data.get("last_term")) or ""),
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none())
+                return
 
-        next_kana = effective_last_kana(reading)
-        ended_with_n = normalize_term(reading).endswith("ん")
+            next_kana = effective_last_kana(reading)
+            ended_with_n = normalize_term(reading).endswith("ん")
 
-        # 仮に記録する（科目は判定が出たら update_word_subject で入れる）。
-        # しりとりは判定を待たずにここから続く。
-        await self._react(message, "✅")
-        self.store.record_word(reading, text, "", message.author.id)
+            # 仮に記録する（科目は判定が出たら update_word_subject で入れる）。
+            # しりとりは判定を待たずにここから続く。
+            await self._react(message, "✅")
+            self.store.record_word(reading, text, "", message.author.id)
 
-        # 判定中の目印メッセージを出し、連携先Claudeに科目判定を依頼する。
-        # 目印は判定結果と同じ形で、科目と意味だけ「判定中」。
-        # リレー無効・依頼失敗のときは何もしない（目印はそのまま残る）。
-        try:
-            placeholder = await message.reply(
-                format_judging(text, next_kana, ended_with_n=ended_with_n,
-                               prev_kana=normalize_term(reading)[-2] if ended_with_n else ""),
-                mention_author=False,
-                allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException:
-            placeholder = None
+            # 判定中の目印メッセージを出す。
+            # 目印は判定結果と同じ形で、科目と意味だけ「判定中」。
+            try:
+                placeholder = await message.reply(
+                    format_judging(text, next_kana, ended_with_n=ended_with_n,
+                                   prev_kana=normalize_term(reading)[-2] if ended_with_n else ""),
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                placeholder = None
         if placeholder is not None:
             await self._request_judgement(message, placeholder, text,
                                           reading, next_kana)
