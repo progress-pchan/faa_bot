@@ -895,6 +895,9 @@ class Shiritori(commands.Cog):
         text = (message.content or "").strip()
         if not text:
             return
+        # ハイフン・ハッシュを含む回答は回答として見なさず無視する
+        if any(c in text for c in ("-", "#", "－", "＃")):
+            return
         if is_self and not is_kana_only(text):
             return
         if is_self:
