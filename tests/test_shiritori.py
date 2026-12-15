@@ -95,6 +95,7 @@ class ReadingTests(unittest.TestCase):
         prompt = build_reading_prompt("算数")
         self.assertIn("算数", prompt)
         self.assertIn('{"kana": "ひらがなの読み"}', prompt)
+        self.assertIn("高校の教科書に出る用語として、最も一般的な読み", prompt)
         self.assertNotIn("科目", prompt)
 
 
