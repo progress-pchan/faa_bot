@@ -32,7 +32,7 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
                              連携先Claude（Pちゃん）が公開チャンネルの
                              会話を見て判断した好感度の自発的な増減。
                              メンションには紐付かない。amount は0以外の
-                             整数で±20まで（クイズの±20と同幅）。対象は
+                             整数で±200まで。対象は
                              サーバーメンバーのみでBotは対象外。履歴に
                              理由を残すだけで、チャンネルへは投稿しない
   POST /relay/shiritori-correct {term, reading, subject, user_id}
@@ -148,7 +148,7 @@ QUIZ_MAX_CHOICES = 6          # リアクションで選べる選択肢の上限
 QUIZ_ROLE_CORRECT = 20        # 対象ロールの正解時
 QUIZ_ROLE_WRONG = -20         # 対象ロールの不正解時
 QUIZ_OTHER_POINTS = 10        # 対象ロール以外は正誤によらず
-AFFINITY_AUTO_MAX_AMOUNT = 20  # 自発的好感度増減の1回上限（affinity.RELAY_AUTO_MAX_AMOUNTと揃える）
+AFFINITY_AUTO_MAX_AMOUNT = 200  # 自発的好感度増減の1回上限（affinity.RELAY_AUTO_MAX_AMOUNTと揃える）
 AFFINITY_AUTO_REASON_MAX_CHARS = 200
 SHIRITORI_CORRECT_TERM_MAX_CHARS = 100     # /relay/shiritori-correct の用語表記の上限
 SHIRITORI_CORRECT_READING_MAX_CHARS = 100  # 同・読みの上限

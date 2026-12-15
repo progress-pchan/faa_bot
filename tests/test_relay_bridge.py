@@ -1130,7 +1130,8 @@ class AdjustByRelayTests(unittest.TestCase):
         self.assertEqual(json.loads(rows[0]["note"])["reason"], "進捗が良い")
 
     def test_adjust_rejects_out_of_range(self):
-        for amount in (0, 21, -21):
+        limit = affinity_module.RELAY_AUTO_MAX_AMOUNT
+        for amount in (0, limit + 1, -limit - 1):
             with self.assertRaises(ValueError):
                 self.cog.adjust_by_relay(42, amount, "理由", self.now)
         row = self.cog.db.execute(
