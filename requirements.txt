@@ -3,3 +3,4 @@ typst==0.15.0
 tzdata
 pymupdf<2
 pillow
+pykakasi>=2.2

@@ -143,6 +143,43 @@ def field_of(subject: str | None) -> str | None:
     return SUBJECT_FIELD.get(subject.strip())
 
 
+_kakasi = None
+_kakasi_failed = False
+
+
+def _get_kakasi():
+    """pykakasiの変換器を遅延初期化して返す。使えなければ None。
+
+    辞書の読み込みは初回だけ。インポートに失敗したら以後は試さない。
+    """
+    global _kakasi, _kakasi_failed
+    if _kakasi is None and not _kakasi_failed:
+        try:
+            from pykakasi import kakasi
+            _kakasi = kakasi()
+        except Exception:
+            _kakasi_failed = True
+    return _kakasi
+
+
+def dictionary_reading(term: str) -> str:
+    """pykakasiで用語をひらがなに直す。読めなければ "" を返す。
+
+    辞書は漢字・かな・カタカナを扱う。英語など辞書で読めない文字は
+    そのまま残るため、結果がかなだけのときだけ採用する。
+    """
+    try:
+        converter = _get_kakasi()
+        if converter is None:
+            return ""
+        hira = "".join(part.get("hira", "")
+                       for part in converter.convert(term))
+    except Exception:
+        return ""
+    hira = normalize_term(hira)
+    return hira if hira and is_kana_only(hira) else ""
+
+
 def build_reading_prompt(term: str) -> str:
     """Groqへ送る読み変換のプロンプト。短くし、JSONだけ返させる。
 
@@ -570,6 +607,24 @@ class Shiritori(commands.Cog):
         if self.session:
             await self.session.close()
 
+    # ---------- 読みの解決（辞書 → Groq） ----------
+
+    async def _resolve_reading(self, text: str) -> str:
+        """用語のひらがな読みを決める。読めなければ "" を返す。
+
+        かな入力ならそのまま。漢字・カタカナは辞書（pykakasi）を先に試し、
+        辞書で読めたらGroqは呼ばない。辞書で読めない英語などだけGroqに回す。
+        """
+        if is_kana_only(text):
+            return normalize_term(text)
+        reading = dictionary_reading(text)
+        if reading:
+            return reading
+        data = await self._groq_json(build_reading_prompt(text),
+                                     parser=parse_reading_response)
+        reading = (data.get("kana") or "").strip()
+        return reading if is_kana_only(reading) else ""
+
     # ---------- Groq ----------
 
     async def _groq_json(self, prompt: str,
@@ -936,24 +991,20 @@ class Shiritori(commands.Cog):
     async def _handle_self_term(self, message: discord.Message, text: str):
         """Bot自身の用語（ひらがな・漢字・英語）の受付。
 
-        ユーザー回答と同じ流れ。Groqは読みをひらがなに直すだけ。
+        ユーザー回答と同じ流れ。読みは辞書（pykakasi）を先に試し、
+        辞書で読めない英語などだけGroqで読む。
         読みで末尾・重複をチェックし、通れば仮に記録して判定を
         待たずにしりとりを続ける。科目判定は連携先Claudeにリレーで
         依頼し、結果が出たら目印を編集する。判定でダメでも減点は
         しない（Botに好感度はない）。アンケートはしない。
         """
-        # 読みを決める（かな入力ならそのまま、漢字・英語ならGroqで読む）
-        if is_kana_only(text):
-            reading = normalize_term(text)
-        else:
-            data = await self._groq_json(build_reading_prompt(text),
-                                         parser=parse_reading_response)
-            reading = (data.get("kana") or "").strip()
-            if not is_kana_only(reading):
-                await self._react(message, "❌")
-                await message.reply(format_no_reading(), mention_author=False,
-                                    allowed_mentions=discord.AllowedMentions.none())
-                return
+        # 読みを決める（かな入力はそのまま、漢字は辞書、英語などはGroq）
+        reading = await self._resolve_reading(text)
+        if not reading:
+            await self._react(message, "❌")
+            await message.reply(format_no_reading(), mention_author=False,
+                                allowed_mentions=discord.AllowedMentions.none())
+            return
 
         # 前の語の末尾と合わなければエラー
         expected = expected_start(self.store.data.get("last_term"))
@@ -1000,22 +1051,18 @@ class Shiritori(commands.Cog):
     async def _handle_user_answer(self, message: discord.Message, text: str):
         """ユーザー回答の受付（v0.3）。
 
-        Groqは読みをひらがなに直すだけ。読みで末尾・重複をチェックし、
+        Groqは読みをひらがなに直すだけ。辞書（pykakasi）で読めた漢字は
+        Groqを呼ばない。読みで末尾・重複をチェックし、
         通れば仮に記録して判定を待たずにしりとりを続ける。科目判定は
         連携先Claudeにリレーで依頼し、結果が出たら目印を編集する。
         """
-        # 読みを決める（かな入力ならそのまま、漢字・英語ならGroqで読む）
-        if is_kana_only(text):
-            reading = normalize_term(text)
-        else:
-            data = await self._groq_json(build_reading_prompt(text),
-                                         parser=parse_reading_response)
-            reading = (data.get("kana") or "").strip()
-            if not is_kana_only(reading):
-                await self._react(message, "❌")
-                await message.reply(format_no_reading(), mention_author=False,
-                                    allowed_mentions=discord.AllowedMentions.none())
-                return
+        # 読みを決める（かな入力はそのまま、漢字は辞書、英語などはGroq）
+        reading = await self._resolve_reading(text)
+        if not reading:
+            await self._react(message, "❌")
+            await message.reply(format_no_reading(), mention_author=False,
+                                allowed_mentions=discord.AllowedMentions.none())
+            return
 
         # 前の語の末尾と合わなければエラー
         expected = expected_start(self.store.data.get("last_term"))
