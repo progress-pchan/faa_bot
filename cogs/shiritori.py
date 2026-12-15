@@ -240,6 +240,11 @@ def build_judge_task_content(term: str, reading: str,
         f"用語: {term}\n"
         f"読み: {reading}\n"
         f"送った人の分野: {field_text}（文系の人は理系科目、理系の人は文系科目の用語だけを出すルールです）\n"
+        "読みは辞書で機械変換したもので、誤っていることがあります"
+        "（例: ヨウ素デンプン反応→ようもとでんぷんはんのう）。"
+        "判定は用語そのもので行い、読みが用語の正しい読みと違うことだけを"
+        "理由に不適切にしないでください。用語がひらがなだけで書かれている"
+        "場合は、その表記自体が読みです。\n"
         "対象となる言葉は、高校生の教科書や大学入試に出るような言葉のみです。\n"
         "誤った言葉、存在しない言葉、受験に出てこないような適さない言葉、"
         "さすがに簡単すぎる言葉は不適切としてください。\n"
@@ -248,7 +253,8 @@ def build_judge_task_content(term: str, reading: str,
         "理科か社会にカタカナ用語としてある場合は、その科目を優先してください。\n"
         "返信はJSONのみで、余計な文は書かないでください。\n"
         "適切な言葉の場合: "
-        '{"verdict": "ok", "subject": "科目", "meaning": "簡潔な意味を1文で"}。\n'
+        '{"verdict": "ok", "subject": "科目", "meaning": "簡潔な意味を1文で", '
+        '"reading": "用語の正しい読み（ひらがな）"}。\n'
         "不適切な言葉の場合: "
         '{"verdict": "ng", "reason": "不適切な理由（例: 受験に出てこない言葉です）"}。'
     )
@@ -259,6 +265,8 @@ def parse_judge_reply(text: str) -> dict:
 
     ok なら {"verdict": "ok", "subject": ..., "meaning": ...}、
     ng なら {"verdict": "ng", "reason": ...} を返す。
+    ok で正しい読み（reading）がかなで付いていれば、それも返す
+    （辞書の誤読を記録側で直すため）。不正な reading は無視する。
     """
     m = re.search(r"\{.*\}", text or "", re.DOTALL)
     if not m:
@@ -274,8 +282,12 @@ def parse_judge_reply(text: str) -> dict:
         subject = str(data.get("subject") or "").strip()
         if not subject:
             return {}
-        return {"verdict": "ok", "subject": subject,
-                "meaning": str(data.get("meaning") or "").strip()}
+        result = {"verdict": "ok", "subject": subject,
+                  "meaning": str(data.get("meaning") or "").strip()}
+        corrected = str(data.get("reading") or "").strip()
+        if corrected and is_kana_only(corrected):
+            result["reading"] = normalize_term(corrected)
+        return result
     if verdict == "ng":
         return {"verdict": "ng",
                 "reason": str(data.get("reason") or "").strip()}
@@ -509,6 +521,33 @@ class ShiritoriStore:
                     e["subject"] = subject
                     e["field"] = field_of(subject) or ""
         self.save()
+
+    def correct_word_reading(self, old_reading: str, new_reading: str,
+                             user_id: int) -> bool:
+        """辞書の誤読で仮記録した用語を、正しい読みへ付け替える。
+
+        words のキーと、その日の daily 記録の用語を直す。まだ最新の語なら
+        last_term も直し、次の開始文字が正しい読みの末尾になるようにする
+        （しりとりが先へ進んでいる場合は last_term には触らない）。
+        正しい読みが既出として記録済みなら、そちらの記録を残して
+        誤読側の記録だけを消す。直したら True。
+        """
+        old_key = normalize_term(old_reading)
+        new_key = normalize_term(new_reading)
+        if not old_key or not new_key or old_key == new_key:
+            return False
+        entry = self.data["words"].pop(old_key, None)
+        if entry is not None and new_key not in self.data["words"]:
+            self.data["words"][new_key] = entry
+        for day_entries in (self.data["daily"] or {}).values():
+            for e in day_entries.get(str(user_id), []):
+                if (normalize_term(e.get("term", "")) == old_key
+                        and not e.get("penalty")):
+                    e["term"] = new_key
+        if normalize_term(self.data.get("last_term") or "") == old_key:
+            self.data["last_term"] = new_key
+        self.save()
+        return True
 
     def record_penalty(self, user_id: int, term: str, reason: str,
                        now: datetime | None = None):
@@ -899,8 +938,19 @@ class Shiritori(commands.Cog):
                     return  # 不正な返信は何もしない
                 if judged["verdict"] == "ok":
                     subject = judged["subject"]
+                    # 判定が正しい読みを返したら、辞書の誤読で仮記録した
+                    # 分を付け替える。表示する次の文字も正しい読みから出す。
+                    corrected = judged.get("reading") or reading
+                    if normalize_term(corrected) != normalize_term(reading):
+                        self.store.correct_word_reading(
+                            reading, corrected, user_message.author.id)
+                        next_kana = effective_last_kana(corrected)
+                        ended_with_n = normalize_term(corrected).endswith("ん")
+                        prev_kana = (normalize_term(corrected)[-2]
+                                     if ended_with_n and len(normalize_term(corrected)) >= 2
+                                     else "")
                     self.store.update_word_subject(
-                        reading, subject, user_message.author.id)
+                        corrected, subject, user_message.author.id)
                     try:
                         await placeholder.edit(content=format_judged_with_meaning(
                             term, subject, judged.get("meaning", ""),

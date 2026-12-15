@@ -203,6 +203,31 @@ class JudgeTaskTests(unittest.TestCase):
         self.assertEqual(parse_judge_reply('{"verdict": "ok"}'), {})
         self.assertEqual(parse_judge_reply('{"verdict": "maybe"}'), {})
 
+    def test_task_content_warns_reading_may_be_wrong(self):
+        # 辞書の誤読（ヨウ素→ようもと等）を理由にngにさせない
+        content = build_judge_task_content(
+            "ヨウ素デンプン反応", "ようもとでんぷんはんのう", "文系")
+        self.assertIn("機械変換", content)
+        self.assertIn("理由に不適切にしない", content)
+        self.assertIn('"reading"', content)
+
+    def test_parse_reply_ok_with_corrected_reading(self):
+        r = parse_judge_reply(
+            '{"verdict": "ok", "subject": "化学", "meaning": "ヨウ素の反応", '
+            '"reading": "ようそでんぷんはんのう"}')
+        self.assertEqual(r["reading"], "ようそでんぷんはんのう")
+
+    def test_parse_reply_ok_reading_katakana_normalized(self):
+        r = parse_judge_reply(
+            '{"verdict": "ok", "subject": "化学", "reading": "ヨウソ"}')
+        self.assertEqual(r["reading"], "ようそ")
+
+    def test_parse_reply_ok_invalid_reading_ignored(self):
+        r = parse_judge_reply(
+            '{"verdict": "ok", "subject": "化学", "reading": "ヨウ素"}')
+        self.assertEqual(r["verdict"], "ok")
+        self.assertNotIn("reading", r)
+
 
 class BotDecideTests(unittest.TestCase):
     """連携先ClaudeがBotの自発投稿のタイミングを決める。
@@ -386,6 +411,35 @@ class StoreTests(unittest.TestCase):
         summary = store.daily_summary("2026-12-10")
         self.assertEqual(summary["42"]["subjects"], ["数学"])
         self.assertEqual(summary["42"]["terms"], ["さんすう"])
+
+    def test_correct_word_reading(self):
+        # 辞書の誤読で仮記録した分を正しい読みへ付け替える
+        store = ShiritoriStore(self.path, self.backup)
+        store.record_word("ようもとでんぷんはんのう", "ヨウ素デンプン反応", "",
+                          42, now=datetime(2026, 12, 10, 12, 0, tzinfo=JST))
+        self.assertTrue(store.correct_word_reading(
+            "ようもとでんぷんはんのう", "ようそでんぷんはんのう", 42))
+        self.assertFalse(store.is_duplicate("ようもとでんぷんはんのう"))
+        self.assertTrue(store.is_duplicate("ようそでんぷんはんのう"))
+        self.assertEqual(store.data["last_term"], "ようそでんぷんはんのう")
+        summary = store.daily_summary("2026-12-10")
+        self.assertEqual(summary["42"]["terms"], ["ようそでんぷんはんのう"])
+
+    def test_correct_word_reading_keeps_last_term_when_chain_moved(self):
+        store = ShiritoriStore(self.path, self.backup)
+        store.record_word("そがまご", "蘇我馬子", "", 42,
+                          now=datetime(2026, 12, 10, 12, 0, tzinfo=JST))
+        store.record_word("ごみ", "ごみ", "", 43,
+                          now=datetime(2026, 12, 10, 12, 1, tzinfo=JST))
+        self.assertTrue(store.correct_word_reading("そがまご", "そがのうまこ", 42))
+        self.assertTrue(store.is_duplicate("そがのうまこ"))
+        self.assertEqual(store.data["last_term"], "ごみ")
+
+    def test_correct_word_reading_noop(self):
+        store = ShiritoriStore(self.path, self.backup)
+        store.record_word("さんすう", "算数", "", 42)
+        self.assertFalse(store.correct_word_reading("さんすう", "さんすう", 42))
+        self.assertFalse(store.correct_word_reading("", "さんすう", 42))
 
 
 def fake_bot():
