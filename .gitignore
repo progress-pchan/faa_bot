@@ -27,3 +27,5 @@ emoji_map.json
 .pytest_cache/
 shiritori_state.json
 shiritori_state_backup.json
+debate_state.json
+debate_state_backup.json
