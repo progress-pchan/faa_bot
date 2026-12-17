@@ -471,13 +471,13 @@ class DebateCogConfigTests(unittest.TestCase):
         cog = self._make_cog({"DEBATE_CHANNEL_ID": "123"})
         self.assertEqual(cog.channel_id, 123)
 
-    def test_channel_id_missing_is_zero(self):
+    def test_channel_id_missing_is_default(self):
         cog = self._make_cog({})
-        self.assertEqual(cog.channel_id, 0)
+        self.assertEqual(cog.channel_id, 1582992330380541983)
 
-    def test_channel_id_invalid_is_zero(self):
+    def test_channel_id_invalid_is_default(self):
         cog = self._make_cog({"DEBATE_CHANNEL_ID": "abc"})
-        self.assertEqual(cog.channel_id, 0)
+        self.assertEqual(cog.channel_id, 1582992330380541983)
 
 
 class HandleMessageTests(unittest.IsolatedAsyncioTestCase):

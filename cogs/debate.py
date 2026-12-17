@@ -1,7 +1,7 @@
 """英語限定ディベートバトル。
 
-仕様: ~/workspace/your_files/faa-debate/english-debate-battle-spec-v0.7.md
-対象チャンネル: bot.config の DEBATE_CHANNEL_ID（未設定なら機能しない）
+仕様: ~/workspace/your_files/faa-debate/english-debate-battle-spec-v0.9.md
+対象チャンネル: 既定 1582992330380541983（.env の DEBATE_CHANNEL_ID で上書き可）
 
 - テーマについて英語で自由に発言する。立場は決めない。
 - 1セクションは 5〜8回（ランダム）の有効回答。回数は最初から表記しない。
@@ -58,6 +58,7 @@ SCORE_POLL_SECONDS = 20
 SCORE_TIMEOUT_SECONDS = 600
 SECTION_WAIT_BUFFER_SECONDS = 60
 NEXT_SECTION_DELAY_SECONDS = 3
+DEFAULT_DEBATE_CHANNEL_ID = 1582992330380541983
 
 SECTION_MIN_COUNT = 5
 SECTION_MAX_COUNT = 8
@@ -483,9 +484,10 @@ class Debate(commands.Cog):
         self.bot = bot
         config = getattr(bot, "config", {}) or {}
         try:
-            self.channel_id = int(config.get("DEBATE_CHANNEL_ID") or 0)
+            self.channel_id = int(config.get("DEBATE_CHANNEL_ID")
+                                  or DEFAULT_DEBATE_CHANNEL_ID)
         except (TypeError, ValueError):
-            self.channel_id = 0
+            self.channel_id = DEFAULT_DEBATE_CHANNEL_ID
         self.api_key = config.get("GROQ_API") or config.get("GROQ_API_KEY") or ""
         self.model = config.get("GROQ_MODEL") or GROQ_MODEL
         self.base_url = (config.get("GROQ_BASE_URL") or GROQ_BASE_URL).rstrip("/")
