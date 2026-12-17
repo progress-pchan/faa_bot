@@ -192,15 +192,18 @@ def build_score_prompt(theme: str, content: str, author_name: str,
     return (body + "\n上の発言を採点し、JSONのみで返してください。"
             "返答の形：{\"stance\": \"pro\"/\"con\"/\"neutral\"/\"unknown\", "
             "\"delta\": 合計, \"applied\": [\"ポイント名\", ...], "
-            "\"comment\": \"日本語で一言\"}")
+            "\"comment\": \"日本語で一言\", "
+            "\"correction\": \"添削案（間違いがなければ空文字）。"
+            "間違っている部分は ~~...~~ の打ち消し線で示し、そのあとに正しい形を書く\"}")
 
 
 def parse_score_reply(data) -> dict | None:
     """採点結果（JSON文字列か dict）を正規化する。不正なら None。
 
-    返す形：{"stance", "delta", "applied", "comment"}。
+    返す形：{"stance", "delta", "applied", "comment", "correction"}。
     stance が不正なら "unknown"、applied が一覧でなければ []、
-    comment が文字列でなければ "" にする。delta が整数でなければ不正。
+    comment・correction が文字列でなければ "" にする。
+    delta が整数でなければ不正。
     """
     if isinstance(data, str):
         try:
@@ -222,8 +225,12 @@ def parse_score_reply(data) -> dict | None:
     comment = data.get("comment")
     if not isinstance(comment, str):
         comment = ""
+    correction = data.get("correction")
+    if not isinstance(correction, str):
+        correction = ""
     return {"stance": stance, "delta": delta,
-            "applied": applied, "comment": comment.strip()}
+            "applied": applied, "comment": comment.strip(),
+            "correction": correction.strip()}
 
 
 def _snippet(content: str) -> str:
@@ -237,6 +244,7 @@ def format_score_entry(entry: dict) -> str:
     """セクション終了時の採点結果1行。
 
     形：`🔵 <@id> +12 （付けたポイントの一覧）「抜粋」コメント`
+    添削案がある場合は2行目に `添削：~~間違い~~ 正しい形` を付ける。
     """
     score = entry.get("score") or {}
     stance = score.get("stance", "unknown")
@@ -249,6 +257,9 @@ def format_score_entry(entry: dict) -> str:
             f"（{applied_text}）「{_snippet(entry.get('content', ''))}」")
     if comment:
         line += f" {comment}"
+    correction = score.get("correction") or ""
+    if correction:
+        line += f"\n添削：{correction}"
     return line
 
 
@@ -270,10 +281,16 @@ def split_message(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
 
 def format_section_scores(theme: str, section_no: int,
                           entries: list[dict]) -> list[str]:
-    """セクション終了時の採点結果（2000文字制限で分割した一覧）。"""
+    """セクション終了時の採点結果（1発言ごとに1メッセージ）。
+
+    先頭は見出しで、続く各要素が1発言分の採点結果。1発言分の行が
+    2000文字を超える場合だけ、その行を分割する。
+    """
     header = f"## セクション{section_no}の採点（テーマ：{theme}）"
-    body = "\n".join([header] + [format_score_entry(e) for e in entries])
-    return split_message(body)
+    messages = [header]
+    for entry in entries:
+        messages.extend(split_message(format_score_entry(entry)))
+    return messages
 
 
 def format_totals(totals: dict) -> str:
@@ -714,7 +731,7 @@ class Debate(commands.Cog):
         sections_total = battle["sections_total"]
         battle["awaiting_scores"] = False
         self.store.save()
-        # 採点結果を投稿する（2000文字制限で分割）。
+        # 採点結果を投稿する（1発言ごとに1メッセージ）。
         for chunk in format_section_scores(theme, section_no, entries):
             try:
                 await channel.send(chunk)

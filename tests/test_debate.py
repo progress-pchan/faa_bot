@@ -129,7 +129,18 @@ class ParseScoreReplyTests(unittest.TestCase):
             "applied": ["文法・スペルが正しい"], "comment": "良い発言"})
         self.assertEqual(parsed, {
             "stance": "pro", "delta": 12,
-            "applied": ["文法・スペルが正しい"], "comment": "良い発言"})
+            "applied": ["文法・スペルが正しい"], "comment": "良い発言",
+            "correction": ""})
+
+    def test_correction_kept(self):
+        parsed = parse_score_reply({
+            "stance": "pro", "delta": 10,
+            "applied": [], "comment": "",
+            "correction": "~~I is~~ I am a student."})
+        self.assertEqual(parsed["correction"], "~~I is~~ I am a student.")
+        parsed = parse_score_reply({"stance": "pro", "delta": 0,
+                                    "correction": 123})
+        self.assertEqual(parsed["correction"], "")
 
     def test_valid_json_string(self):
         parsed = parse_score_reply(
@@ -199,6 +210,25 @@ class FormatScoreEntryTests(unittest.TestCase):
                       "applied": [], "comment": ""}})
         self.assertIn("…", text)
 
+    def test_correction_on_second_line(self):
+        text = format_score_entry({
+            "user_id": 111, "content": "I is a student.",
+            "score": {"stance": "pro", "delta": 8,
+                      "applied": ["文法・スペルミスが多い"],
+                      "comment": "",
+                      "correction": "~~I is~~ I am a student."}})
+        lines = text.split("\n")
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1], "添削：~~I is~~ I am a student.")
+
+    def test_no_correction_line_when_empty(self):
+        text = format_score_entry({
+            "user_id": 111, "content": "I am a student.",
+            "score": {"stance": "pro", "delta": 5,
+                      "applied": ["文法・スペルが正しい"], "comment": "",
+                      "correction": ""}})
+        self.assertNotIn("添削：", text)
+
 
 class SplitMessageTests(unittest.TestCase):
     def test_short_text_is_one_chunk(self):
@@ -226,10 +256,12 @@ class FormatSectionScoresTests(unittest.TestCase):
                        "applied": ["テーマと関係がない"], "comment": ""}},
         ]
         chunks = format_section_scores("Should uniforms be abolished?", 1, entries)
-        joined = "\n".join(chunks)
-        self.assertIn("## セクション1の採点", joined)
-        self.assertIn("<@111>", joined)
-        self.assertIn("<@222>", joined)
+        # 見出し1件＋発言1件ごとに1メッセージ。
+        self.assertEqual(len(chunks), 3)
+        self.assertIn("## セクション1の採点", chunks[0])
+        self.assertIn("<@111>", chunks[1])
+        self.assertNotIn("<@222>", chunks[1])
+        self.assertIn("<@222>", chunks[2])
         for chunk in chunks:
             self.assertLessEqual(len(chunk), MAX_MESSAGE_CHARS)
 
