@@ -17,7 +17,7 @@ from cogs import affinity as affinity_module
 from cogs.affinity import Affinity
 from cogs.debate import (
     CONTEXT_MESSAGES, JAPANESE_RATIO_THRESHOLD, MAX_MESSAGE_CHARS,
-    SCORING_POINTS, SECTION_MAX_COUNT, SECTION_MIN_COUNT,
+    SCORING_POINT_NAMES, SECTION_MAX_COUNT, SECTION_MIN_COUNT,
     Debate, DebateStore, build_score_task_content, format_accept_reply,
     format_score_entry, format_section_scores, format_totals,
     japanese_ratio, parse_score_reply, random_section_count,
@@ -125,12 +125,24 @@ class RandomSectionCountTests(unittest.TestCase):
 class ParseScoreReplyTests(unittest.TestCase):
     def test_valid_dict(self):
         parsed = parse_score_reply({
-            "stance": "pro", "delta": 12,
-            "applied": ["文法・スペルが正しい"], "comment": "良い発言"})
+            "stance": "pro", "delta": 3,
+            "applied": [{"name": "文法・スペルが正しい", "points": 1},
+                        {"name": "具体例や根拠がある", "points": 2}],
+            "comment": "良い発言"})
         self.assertEqual(parsed, {
-            "stance": "pro", "delta": 12,
-            "applied": ["文法・スペルが正しい"], "comment": "良い発言",
-            "correction": ""})
+            "stance": "pro", "delta": 3,
+            "applied": [{"name": "文法・スペルが正しい", "points": 1},
+                        {"name": "具体例や根拠がある", "points": 2}],
+            "comment": "良い発言", "correction": ""})
+
+    def test_applied_plain_string_becomes_points_none(self):
+        parsed = parse_score_reply({
+            "stance": "pro", "delta": 1,
+            "applied": ["文法・スペルが正しい", 123,
+                        {"name": "具体例や根拠がある", "points": "2"}]})
+        self.assertEqual(parsed["applied"], [
+            {"name": "文法・スペルが正しい", "points": None},
+            {"name": "具体例や根拠がある", "points": None}])
 
     def test_correction_kept(self):
         parsed = parse_score_reply({
@@ -177,57 +189,74 @@ class ParseScoreReplyTests(unittest.TestCase):
 class FormatScoreEntryTests(unittest.TestCase):
     def test_pro_positive(self):
         text = format_score_entry({
-            "user_id": 111, "content": "I think uniforms are expensive.",
-            "score": {"stance": "pro", "delta": 12,
-                      "applied": ["文法・スペルが正しい", "具体例や根拠がある"],
-                      "comment": "具体例があって分かりやすい"}})
-        self.assertTrue(text.startswith("🔵 <@111> +12 "))
-        self.assertIn("文法・スペルが正しい", text)
-        self.assertIn("具体例があって分かりやすい", text)
+            "user_id": 111,
+            "content": "I think uniforms are expensive for families.",
+            "score": {"stance": "pro", "delta": 3,
+                      "applied": [{"name": "文法・スペルが正しい", "points": 1},
+                                  {"name": "具体例や根拠がある", "points": 1},
+                                  {"name": "立場が明確である", "points": 1}],
+                      "comment": "具体例があって分かりやすい",
+                      "correction": ""}})
+        lines = text.split("\n")
+        self.assertEqual(lines[0], "**🔵 <@111> : 賛成**")
+        self.assertEqual(lines[1], "文法・スペルが正しい+1")
+        self.assertEqual(lines[2], "具体例や根拠がある+1")
+        self.assertEqual(lines[3], "立場が明確である+1")
+        self.assertEqual(lines[4], "")
+        self.assertEqual(lines[5], "添削:")
+        self.assertEqual(
+            lines[6],
+            "「I think uniforms are expensive for families.」")
+        self.assertEqual(lines[7], "")
+        self.assertEqual(lines[8], "一言: 具体例があって分かりやすい")
+        self.assertEqual(lines[9], "## 採点結果: +3好感度")
 
-    def test_con_negative(self):
+    def test_con_negative_with_correction(self):
         text = format_score_entry({
-            "user_id": 222, "content": "No, I disagree.",
-            "score": {"stance": "con", "delta": -5,
-                      "applied": ["テーマと関係がない"], "comment": ""}})
-        self.assertTrue(text.startswith("🔴 <@222> -5 "))
+            "user_id": 222, "content": "I is agree because uniforms is expensive.",
+            "score": {"stance": "con", "delta": -2,
+                      "applied": [{"name": "文法・スペルミスが多い", "points": -1},
+                                  {"name": "内容が薄い・主張がない", "points": -1}],
+                      "comment": "",
+                      "correction": "~~I is agree because uniforms is~~ I agree because uniforms are expensive."}})
+        lines = text.split("\n")
+        self.assertEqual(lines[0], "**🔴 <@222> : 反対**")
+        self.assertEqual(lines[1], "文法・スペルミスが多い-1")
+        self.assertEqual(lines[2], "内容が薄い・主張がない-1")
+        self.assertIn("添削:", lines)
+        self.assertIn("~~I is agree because uniforms is~~", text)
+        self.assertNotIn("一言:", text)
+        self.assertEqual(lines[-1], "## 採点結果: -2好感度")
 
     def test_neutral_and_unknown(self):
         text = format_score_entry({
             "user_id": 333, "content": "Maybe both sides have a point.",
-            "score": {"stance": "neutral", "delta": 3,
-                      "applied": [], "comment": ""}})
-        self.assertTrue(text.startswith("🟢 <@333> +3 "))
+            "score": {"stance": "neutral", "delta": 0,
+                      "applied": [], "comment": "", "correction": ""}})
+        lines = text.split("\n")
+        self.assertEqual(lines[0], "**🟢 <@333> : 中立**")
+        self.assertEqual(lines[1], "採点なし")
+        self.assertEqual(lines[-1], "## 採点結果: +0好感度")
         text = format_score_entry({"user_id": 444, "content": "Hello.",
                                    "score": None})
-        self.assertTrue(text.startswith("❓ <@444> +0 "))
-        self.assertIn("採点なし", text)
-
-    def test_long_content_is_snipped(self):
-        text = format_score_entry({
-            "user_id": 111, "content": "word " * 30,
-            "score": {"stance": "pro", "delta": 5,
-                      "applied": [], "comment": ""}})
-        self.assertIn("…", text)
-
-    def test_correction_on_second_line(self):
-        text = format_score_entry({
-            "user_id": 111, "content": "I is a student.",
-            "score": {"stance": "pro", "delta": 8,
-                      "applied": ["文法・スペルミスが多い"],
-                      "comment": "",
-                      "correction": "~~I is~~ I am a student."}})
         lines = text.split("\n")
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[1], "添削：~~I is~~ I am a student.")
+        self.assertEqual(lines[0], "**❓ <@444> : 不明**")
+        self.assertEqual(lines[1], "採点なし")
+        self.assertIn("「Hello.」", text)
 
-    def test_no_correction_line_when_empty(self):
+    def test_unknown_point_name_shown_without_value(self):
         text = format_score_entry({
-            "user_id": 111, "content": "I am a student.",
-            "score": {"stance": "pro", "delta": 5,
-                      "applied": ["文法・スペルが正しい"], "comment": "",
+            "user_id": 111, "content": "Hi.",
+            "score": {"stance": "pro", "delta": 0,
+                      "applied": ["知らないポイント"], "comment": "",
                       "correction": ""}})
-        self.assertNotIn("添削：", text)
+        self.assertIn("知らないポイント", text)
+        text = format_score_entry({
+            "user_id": 111, "content": "Hi.",
+            "score": {"stance": "pro", "delta": 0,
+                      "applied": [{"name": "知らないポイント", "points": None}],
+                      "comment": "", "correction": ""}})
+        self.assertIn("知らないポイント", text)
 
 
 class SplitMessageTests(unittest.TestCase):
@@ -281,18 +310,12 @@ class FormatTotalsTests(unittest.TestCase):
 
 class ScoringPointsTests(unittest.TestCase):
     def test_all_spec_points_present(self):
-        names = [name for name, _ in SCORING_POINTS]
+        names = list(SCORING_POINT_NAMES)
         self.assertEqual(len(names), 25)
         for expected in ("文法・スペルが正しい", "立場が明確である",
                          "会話の流れに沿っている", "感情的・攻撃的な表現がある",
                          "議論を促す質問を投げかけている"):
             self.assertIn(expected, names)
-
-    def test_max_and_min_match_spec(self):
-        plus = sum(p for _, p in SCORING_POINTS if p > 0)
-        minus = sum(p for _, p in SCORING_POINTS if p < 0)
-        self.assertEqual(plus, 63)
-        self.assertEqual(minus, -54)
 
 
 class BuildScoreTaskContentTests(unittest.TestCase):
@@ -306,7 +329,8 @@ class BuildScoreTaskContentTests(unittest.TestCase):
         self.assertIn("I think uniforms are expensive.", content)
         self.assertIn("Hanako: I agree with uniforms.", content)
         self.assertIn("Uniforms cost a lot.", content)
-        self.assertIn("文法・スペルが正しい +5", content)
+        self.assertIn("- 文法・スペルが正しい", content)
+        self.assertNotIn("文法・スペルが正しい +", content)
 
     def test_no_context_sections_when_empty(self):
         content = build_score_task_content(

@@ -64,7 +64,6 @@ SECTION_MAX_COUNT = 8
 JAPANESE_RATIO_THRESHOLD = 0.3
 CONTEXT_MESSAGES = 3
 OWN_MESSAGES = 3
-SNIPPET_LEN = 60
 MAX_MESSAGE_CHARS = 2000
 GROQ_SCORE_CONCURRENCY = 2
 
@@ -83,32 +82,32 @@ TOPICS = [
 ]
 
 # 採点ポイント一覧（仕様 v0.7。名前と点数の対応）。
-SCORING_POINTS = [
-    ("文法・スペルが正しい", 5),
-    ("具体例や根拠がある", 5),
-    ("論理が一貫している", 5),
-    ("新しい視点・独創性がある", 5),
-    ("他の人の発言を踏まえて反論・発展させている", 5),
-    ("立場が明確である", 5),
-    ("立場と主張の内容が一致している", 5),
-    ("会話の流れに沿っている", 5),
-    ("前の発言の質問・指摘に的確に答えている", 5),
-    ("自分の前の発言と内容が一貫している", 5),
-    ("議論を深める新しい論点を出している", 5),
-    ("相手の主張の弱点を的確に突いている", 5),
-    ("議論を促す質問を投げかけている", 3),
-    ("文法・スペルミスが多い", -5),
-    ("テーマと関係がない", -5),
-    ("論理が飛躍している・矛盾している", -5),
-    ("内容が薄い・主張がない", -5),
-    ("日本語が混ざっている", -3),
-    ("同じ内容の繰り返し", -3),
-    ("立場が不明・曖昧である", -5),
-    ("立場が途中で変わっている・矛盾している", -5),
-    ("会話の流れを無視している", -5),
-    ("自分の前の発言と内容が矛盾している", -5),
-    ("感情的・攻撃的な表現がある", -5),
-    ("一言だけ・短すぎて内容がない", -3),
+SCORING_POINT_NAMES = [
+    "文法・スペルが正しい",
+    "具体例や根拠がある",
+    "論理が一貫している",
+    "新しい視点・独創性がある",
+    "他の人の発言を踏まえて反論・発展させている",
+    "立場が明確である",
+    "立場と主張の内容が一致している",
+    "会話の流れに沿っている",
+    "前の発言の質問・指摘に的確に答えている",
+    "自分の前の発言と内容が一貫している",
+    "議論を深める新しい論点を出している",
+    "相手の主張の弱点を的確に突いている",
+    "議論を促す質問を投げかけている",
+    "文法・スペルミスが多い",
+    "テーマと関係がない",
+    "論理が飛躍している・矛盾している",
+    "内容が薄い・主張がない",
+    "日本語が混ざっている",
+    "同じ内容の繰り返し",
+    "立場が不明・曖昧である",
+    "立場が途中で変わっている・矛盾している",
+    "会話の流れを無視している",
+    "自分の前の発言と内容が矛盾している",
+    "感情的・攻撃的な表現がある",
+    "一言だけ・短すぎて内容がない",
 ]
 
 STANCE_VALUES = ("pro", "con", "neutral", "unknown")
@@ -179,7 +178,7 @@ def build_score_task_content(theme: str, content: str, author_name: str,
         lines.append("この人のこれまでの発言：")
         lines += [f"- {c}" for c in own_messages]
     lines.append("採点ポイント：")
-    lines += [f"- {name} {points:+d}" for name, points in SCORING_POINTS]
+    lines += [f"- {name}" for name in SCORING_POINT_NAMES]
     return "\n".join(lines)
 
 
@@ -191,17 +190,43 @@ def build_score_prompt(theme: str, content: str, author_name: str,
                                     prev_messages, own_messages)
     return (body + "\n上の発言を採点し、JSONのみで返してください。"
             "返答の形：{\"stance\": \"pro\"/\"con\"/\"neutral\"/\"unknown\", "
-            "\"delta\": 合計, \"applied\": [\"ポイント名\", ...], "
+            "\"delta\": 合計, "
+            "\"applied\": [{\"name\": \"ポイント名\", \"points\": 点数}, ...], "
             "\"comment\": \"日本語で一言\", "
             "\"correction\": \"添削案（間違いがなければ空文字）。"
-            "間違っている部分は ~~...~~ の打ち消し線で示し、そのあとに正しい形を書く\"}")
+            "間違っている部分は ~~...~~ の打ち消し線で示し、そのあとに正しい形を書く\"}。"
+            "各ポイントの点数は、どれくらい当てはまるかで幅を持って決める。"
+            "delta は付けたポイントの合計。")
+
+
+def _normalize_applied(applied) -> list[dict]:
+    """applied を [{"name", "points"}] の一覧に正規化する。
+
+    要素は {"name": ..., "points": int} か、名前だけの文字列を受け付ける。
+    文字列の場合と points が整数でない場合は points を None にする。
+    """
+    if not isinstance(applied, list):
+        return []
+    normalized = []
+    for item in applied:
+        if isinstance(item, dict):
+            name = item.get("name")
+            points = item.get("points")
+            if not isinstance(name, str):
+                continue
+            if isinstance(points, bool) or not isinstance(points, int):
+                points = None
+            normalized.append({"name": name, "points": points})
+        elif isinstance(item, str):
+            normalized.append({"name": item, "points": None})
+    return normalized
 
 
 def parse_score_reply(data) -> dict | None:
     """採点結果（JSON文字列か dict）を正規化する。不正なら None。
 
     返す形：{"stance", "delta", "applied", "comment", "correction"}。
-    stance が不正なら "unknown"、applied が一覧でなければ []、
+    applied は [{"name", "points"}] の一覧。stance が不正なら "unknown"、
     comment・correction が文字列でなければ "" にする。
     delta が整数でなければ不正。
     """
@@ -218,10 +243,7 @@ def parse_score_reply(data) -> dict | None:
     stance = data.get("stance")
     if stance not in STANCE_VALUES:
         stance = "unknown"
-    applied = data.get("applied")
-    if not isinstance(applied, list):
-        applied = []
-    applied = [str(a) for a in applied]
+    applied = _normalize_applied(data.get("applied"))
     comment = data.get("comment")
     if not isinstance(comment, str):
         comment = ""
@@ -233,34 +255,50 @@ def parse_score_reply(data) -> dict | None:
             "correction": correction.strip()}
 
 
-def _snippet(content: str) -> str:
-    text = " ".join((content or "").split())
-    if len(text) > SNIPPET_LEN:
-        return text[:SNIPPET_LEN] + "…"
-    return text or "（本文なし）"
-
-
 def format_score_entry(entry: dict) -> str:
-    """セクション終了時の採点結果1行。
+    """セクション終了時の採点結果（1発言分）。
 
-    形：`🔵 <@id> +12 （付けたポイントの一覧）「抜粋」コメント`
-    添削案がある場合は2行目に `添削：~~間違い~~ 正しい形` を付ける。
+    形：
+    **🔵 <@id> : 賛成**
+    文法・スペルが正しい+1
+    具体例や根拠がある+1
+
+    添削:
+    「~~I is~~ I am a student.」
+
+    一言: コメント
+    ## 採点結果: +3好感度
     """
     score = entry.get("score") or {}
     stance = score.get("stance", "unknown")
     emoji = STANCE_EMOJI.get(stance, "❓")
+    label = STANCE_LABEL.get(stance, "不明")
     delta = score.get("delta", 0)
     applied = score.get("applied") or []
-    applied_text = "、".join(applied) if applied else "採点なし"
-    comment = score.get("comment") or ""
-    line = (f"{emoji} <@{entry['user_id']}> {delta:+d} "
-            f"（{applied_text}）「{_snippet(entry.get('content', ''))}」")
-    if comment:
-        line += f" {comment}"
+    lines = [f"**{emoji} <@{entry['user_id']}> : {label}**"]
+    if applied:
+        for item in applied:
+            if isinstance(item, dict):
+                name = item.get("name", "")
+                points = item.get("points")
+            else:
+                name, points = str(item), None
+            if points is None:
+                lines.append(str(name))
+            else:
+                lines.append(f"{name}{points:+d}")
+    else:
+        lines.append("採点なし")
+    lines.append("")
+    lines.append("添削:")
     correction = score.get("correction") or ""
-    if correction:
-        line += f"\n添削：{correction}"
-    return line
+    lines.append(f"「{correction or entry.get('content', '') or '（本文なし）'}」")
+    comment = score.get("comment") or ""
+    if comment:
+        lines.append("")
+        lines.append(f"一言: {comment}")
+    lines.append(f"## 採点結果: {delta:+d}好感度")
+    return "\n".join(lines)
 
 
 def split_message(text: str, limit: int = MAX_MESSAGE_CHARS) -> list[str]:
