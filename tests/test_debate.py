@@ -16,11 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from cogs import affinity as affinity_module
 from cogs.affinity import Affinity
 from cogs.debate import (
-    CONTEXT_MESSAGES, JAPANESE_RATIO_THRESHOLD, MAX_MESSAGE_CHARS,
-    SCORING_POINT_NAMES, SECTION_MAX_COUNT, SECTION_MIN_COUNT,
-    Debate, DebateStore, build_score_task_content, format_accept_reply,
-    format_score_entry, format_section_scores, format_totals,
-    japanese_ratio, parse_score_reply, random_section_count,
+    BOT_ANSWER_ANCHOR_TEXT, BOT_ANSWER_KIND, CONTEXT_MESSAGES,
+    JAPANESE_RATIO_THRESHOLD, MAX_MESSAGE_CHARS, SCORING_POINT_NAMES,
+    SECTION_MAX_COUNT, SECTION_MIN_COUNT, Debate, DebateStore,
+    build_bot_answer_task_content, build_score_task_content,
+    format_accept_reply, format_score_entry, format_section_scores,
+    format_totals, japanese_ratio, parse_score_reply, random_section_count,
     reaction_for, split_message, validate_answer,
 )
 
@@ -675,6 +676,144 @@ class HandleMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(totals), 1)
         self.assertIn("<@111>", totals[0])
         self.assertNotIn("<@999>", totals[0])
+
+
+class BotAnswerTests(unittest.IsolatedAsyncioTestCase):
+    """知人Muse経由のBot回答（kind: debate_bot_answer）。"""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = DebateStore(Path(self.tmp.name) / "s.json",
+                                 Path(self.tmp.name) / "s_backup.json")
+        self.channel = SimpleNamespace(
+            id=777, guild=SimpleNamespace(get_member=lambda uid: None),
+            send=AsyncMock(), fetch_message=AsyncMock(return_value=None))
+        self.relay = SimpleNamespace(
+            enabled=True,
+            queue=SimpleNamespace(get=AsyncMock(return_value=None)),
+            enqueue_task=AsyncMock(return_value=True),
+            mark_fallback_done=AsyncMock(return_value=None))
+        self.bot = SimpleNamespace(
+            config={"DEBATE_CHANNEL_ID": "777"},
+            get_cog=lambda name: self.relay if name == "RelayBridge" else None,
+            get_channel=lambda cid: self.channel)
+        self.cog = Debate(self.bot, store=self.store)
+        self.addAsyncCleanup(self._cancel_tasks)
+        self._patch_poll = patch(
+            "cogs.debate.BOT_ANSWER_POLL_SECONDS", 0.01)
+        self._patch_poll.start()
+        self.addCleanup(self._patch_poll.stop)
+        self._anchors = []
+        self._sent = []
+
+    async def _cancel_tasks(self):
+        tasks = [t for t in list(self.cog._score_tasks) if not t.done()]
+        if self.cog._section_task is not None:
+            tasks.append(self.cog._section_task)
+        if self.cog._bot_answer_task is not None:
+            tasks.append(self.cog._bot_answer_task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _queue_get_once(self, item):
+        calls = {"n": 0}
+
+        async def fake_get(event_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return item
+            return None
+
+        return fake_get
+
+    def _send_side_effect(self, text):
+        if text == BOT_ANSWER_ANCHOR_TEXT:
+            anchor = SimpleNamespace(id=777,
+                                     delete=AsyncMock(return_value=None))
+            self._anchors.append(anchor)
+            return anchor
+        sent = SimpleNamespace(
+            guild=SimpleNamespace(), channel=self.channel,
+            author=SimpleNamespace(id=999, bot=True),
+            content=text, id=2001 + len(self._sent),
+            reference=None,
+            add_reaction=AsyncMock(), reply=AsyncMock())
+        self._sent.append(sent)
+        return sent
+
+    def test_bot_answer_task_content(self):
+        content = build_bot_answer_task_content("Should uniforms be abolished?")
+        self.assertIn("Should uniforms be abolished?", content)
+        self.assertIn("「回答して」", content)
+
+    async def test_request_enqueues_bot_answer_task(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None))
+        self.channel.send.return_value = anchor
+        await self.cog._request_bot_answer(self.channel)
+        self.channel.send.assert_awaited_once_with(BOT_ANSWER_ANCHOR_TEXT)
+        self.relay.enqueue_task.assert_awaited_once()
+        args = self.relay.enqueue_task.await_args.args
+        self.assertEqual(args[0], anchor)
+        self.assertEqual(args[1], BOT_ANSWER_KIND)
+        self.assertIn("Theme?", args[2])
+        self.assertTrue(self.cog._bot_answer_pending)
+        self.assertIsNotNone(self.cog._bot_answer_task)
+
+    async def test_reply_is_reposted_as_bot_answer(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        raw = SimpleNamespace(id=888,
+                              content="School uniforms are expensive.",
+                              delete=AsyncMock(return_value=None))
+        self.channel.fetch_message = AsyncMock(return_value=raw)
+        self.relay.queue.get = self._queue_get_once({
+            "state": "done", "silent": False, "result_message_id": "888"})
+        self.channel.send.side_effect = self._send_side_effect
+        await self.cog._request_bot_answer(self.channel)
+        first_task = self.cog._bot_answer_task
+        self.assertIsNotNone(first_task)
+        await first_task
+        raw.delete.assert_awaited_once()
+        self.assertEqual(len(self._anchors), 2)
+        self._anchors[0].delete.assert_awaited_once()
+        self.assertEqual(len(self._sent), 1)
+        self.assertEqual(self._sent[0].content,
+                         "School uniforms are expensive.")
+        self.assertEqual(self.store.current()["section_count"], 1)
+        self._sent[0].add_reaction.assert_awaited_once_with("✅")
+        # Bot回答の依頼がもう1件出ている（採点タスクとは別）
+        bot_answer_calls = [
+            c for c in self.relay.enqueue_task.await_args_list
+            if c.args[1] == BOT_ANSWER_KIND]
+        self.assertEqual(len(bot_answer_calls), 2)
+
+    async def test_silent_reply_reenqueues(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        self.relay.queue.get = self._queue_get_once({
+            "state": "done", "silent": True})
+        anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None))
+        self.channel.send.return_value = anchor
+        await self.cog._request_bot_answer(self.channel)
+        first_task = self.cog._bot_answer_task
+        await first_task
+        anchor.delete.assert_awaited_once()
+        self.assertEqual(self.relay.enqueue_task.await_count, 2)
+        self.assertEqual(self.store.current()["section_count"], 0)
+
+    async def test_battle_end_deletes_anchor(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None))
+        self.channel.send.return_value = anchor
+        await self.cog._request_bot_answer(self.channel)
+        first_task = self.cog._bot_answer_task
+        self.store.end_battle()
+        await first_task
+        anchor.delete.assert_awaited_once()
+        self.relay.mark_fallback_done.assert_awaited_once_with(777)
+        self.assertFalse(self.cog._bot_answer_pending)
 
 
 if __name__ == "__main__":

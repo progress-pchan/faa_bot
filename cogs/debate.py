@@ -24,6 +24,9 @@
   増減を投稿して対戦終了。キューに次の対戦があれば自動で開始する。
 - `/debate say` で Bot 自身に回答させることもできる（開始者か管理者だけ）。
   Bot の回答もユーザーと同じように受け付けて採点するが、好感度は変えない。
+- 対戦中は知人Museへの Bot 回答の依頼（kind: debate_bot_answer）を
+  常に1件だけ待機させる。ユーザーが知人Museに「回答して」と言った
+  ときだけ返信が来て、Bot の投稿として出し直して採点する。
 """
 from __future__ import annotations
 
@@ -61,6 +64,9 @@ SCORE_TIMEOUT_SECONDS = 600
 SECTION_WAIT_BUFFER_SECONDS = 60
 NEXT_SECTION_DELAY_SECONDS = 3
 DEFAULT_DEBATE_CHANNEL_ID = 1582992330380541983
+BOT_ANSWER_KIND = "debate_bot_answer"
+BOT_ANSWER_POLL_SECONDS = 20
+BOT_ANSWER_ANCHOR_TEXT = "💬 Botの回答待ち（知人Muse用）"
 
 SECTION_MIN_COUNT = 5
 SECTION_MAX_COUNT = 8
@@ -183,6 +189,21 @@ def build_score_task_content(theme: str, content: str, author_name: str,
     lines.append("採点ポイント：")
     lines += [f"- {name}" for name in SCORING_POINT_NAMES]
     return "\n".join(lines)
+
+
+def build_bot_answer_task_content(theme: str) -> str:
+    """知人MuseへBotの回答を頼むタスク文面。
+
+    ユーザーが知人Museに「回答して」と言ったときだけ返信が来る。
+    """
+    return (
+        "ディベートのテーマについて、Botの代わりに英語で意見を1つ言ってください。\n"
+        f"テーマ：{theme}\n\n"
+        "ユーザーがあなたに「回答して」と言ったときだけ、このタスクに返信してください。\n"
+        "言われていないときは返信しないでください。\n"
+        "返信は英語の意見文だけにしてください（説明や日本語は入れないでください）。\n"
+        "返信は Bot の投稿としてチャンネルに出され、ユーザーと同じように採点されます。\n"
+    )
 
 
 def build_score_prompt(theme: str, content: str, author_name: str,
@@ -500,6 +521,8 @@ class Debate(commands.Cog):
         self._session: aiohttp.ClientSession | None = None
         self._answer_lock = asyncio.Lock()
         self._bot_answer_ids: set[int] = set()
+        self._bot_answer_pending = False
+        self._bot_answer_task: asyncio.Task | None = None
         self._score_tasks: list[asyncio.Task] = []
         self._section_task: asyncio.Task | None = None
 
@@ -531,6 +554,12 @@ class Debate(commands.Cog):
         try:
             await message.add_reaction(emoji)
         except discord.HTTPException:
+            pass
+
+    async def _delete_quietly(self, message):
+        try:
+            await message.delete()
+        except Exception:
             pass
 
     def _display_name(self, guild, user_id: int) -> str:
@@ -837,6 +866,117 @@ class Debate(commands.Cog):
                 "採点はセクション終了後にまとめて送ります。")
         except discord.HTTPException:
             LOGGER.exception("ディベートの開始メッセージの投稿に失敗")
+        await self._request_bot_answer(channel)
+
+    # ---------- Botの回答（連携先Claude） ----------
+
+    async def _request_bot_answer(self, channel):
+        """知人MuseへBotの回答を頼むタスクをキューへ入れる。
+
+        対戦中は常に1件だけ待機させる。ユーザーが知人Museに
+        「回答して」と言ったときだけ返信が来る。返信が来たら
+        リプライを消して通常投稿として出し直し、Botの回答として
+        受け付けて採点する（しりとりのBot用語と同じ形）。
+        """
+        if self._bot_answer_pending:
+            return
+        battle = self.store.current()
+        if battle is None:
+            return
+        relay = self._relay_cog()
+        if relay is None or not relay.enabled:
+            return
+        try:
+            anchor = await channel.send(BOT_ANSWER_ANCHOR_TEXT)
+        except discord.HTTPException:
+            return
+        content = build_bot_answer_task_content(battle["theme"])
+        try:
+            ok = await relay.enqueue_task(anchor, BOT_ANSWER_KIND, content,
+                                          author="ディベート")
+        except Exception:
+            LOGGER.exception("ディベートのBot回答の依頼に失敗")
+            ok = False
+        if not ok:
+            await self._delete_quietly(anchor)
+            return
+        self._bot_answer_pending = True
+        self._bot_answer_task = asyncio.create_task(
+            self._watch_bot_answer(channel, anchor, battle["run_id"]))
+
+    async def _watch_bot_answer(self, channel, anchor, run_id: str):
+        """知人MuseのBot回答の返信を待つ。
+
+        返信は /relay/reply でアンカーへの返信として投稿される。
+        リプライ形式の投稿は回答として数えられないため、消して
+        通常投稿として出し直し、Botの回答として受け付けて採点する。
+        タスクが消費されたら、対戦中なら次の依頼を出す。
+        対戦終了・次の対戦のときは、遅れてきた返信を止め、目印を消す。
+        """
+        relay = self._relay_cog()
+        try:
+            while True:
+                await asyncio.sleep(BOT_ANSWER_POLL_SECONDS)
+                battle = self.store.current()
+                if battle is None or battle.get("run_id") != run_id:
+                    if relay is not None:
+                        try:
+                            await relay.mark_fallback_done(anchor.id)
+                        except Exception:
+                            pass
+                    await self._delete_quietly(anchor)
+                    self._bot_answer_pending = False
+                    if battle is not None:
+                        await self._request_bot_answer(channel)
+                    return
+                item = await relay.queue.get(str(anchor.id)) if relay else None
+                if item is None:
+                    continue
+                if item.get("silent"):
+                    # 無言＝今回は出さない。目印を消して次の依頼を出す。
+                    await self._delete_quietly(anchor)
+                    self._bot_answer_pending = False
+                    if self.store.current() is not None:
+                        await self._request_bot_answer(channel)
+                    return
+                if item.get("state") != "done":
+                    continue
+                result_id = item.get("result_message_id")
+                raw = None
+                if result_id:
+                    try:
+                        raw = await channel.fetch_message(int(result_id))
+                    except (ValueError, discord.HTTPException):
+                        raw = None
+                if raw is None:
+                    await self._delete_quietly(anchor)
+                    self._bot_answer_pending = False
+                    if self.store.current() is not None:
+                        await self._request_bot_answer(channel)
+                    return
+                raw_text = (raw.content or "").strip()
+                await self._delete_quietly(raw)
+                await self._delete_quietly(anchor)
+                self._bot_answer_pending = False
+                if not raw_text:
+                    if self.store.current() is not None:
+                        await self._request_bot_answer(channel)
+                    return
+                if self.store.current() is None:
+                    return
+                try:
+                    sent = await channel.send(raw_text)
+                except discord.HTTPException:
+                    return
+                self._bot_answer_ids.add(sent.id)
+                await self._handle_message(sent)
+                if self.store.current() is not None:
+                    await self._request_bot_answer(channel)
+                return
+        except Exception:
+            LOGGER.exception("ディベートのBot回答の待ち受けに失敗")
+            await self._delete_quietly(anchor)
+            self._bot_answer_pending = False
 
     # ---------- 発言の受付 ----------
 
@@ -849,7 +989,8 @@ class Debate(commands.Cog):
         await self._handle_message(message)
 
     async def _handle_message(self, message: discord.Message):
-        # Botの投稿は、/debate say で回答させたものだけ対象にする。
+        # Botの投稿は、/debate say か知人Museの Bot 回答で
+        # 回答させたものだけ対象にする。
         # （セクション結果などのBot投稿に ❌ が付くのを防ぐ）
         if message.author.bot:
             if message.id not in self._bot_answer_ids:
