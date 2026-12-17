@@ -52,6 +52,7 @@ LABELS = {
     "admin": "管理者による調整",
     "quiz": "リスニングクイズ",
     "relay_auto": "Pちゃんの判断",
+    "debate": "英語ディベート",
 }
 
 SCHEMA = """
@@ -270,6 +271,43 @@ class Affinity(commands.Cog):
             self.db.execute(
                 "INSERT INTO affinity_log (user_id,delta,reason,ref_id,note,day,created_at) "
                 "VALUES (?,?,'relay_auto',NULL,?,?,?)",
+                (user_id, amount, note, self._today(now), now.isoformat()),
+            )
+        self._rank_cache.clear()
+        return before, after
+
+    def adjust_by_debate(self, user_id: int, amount: int, reason: str,
+                         now: datetime) -> tuple[int, int] | None:
+        """英語ディベートの採点結果（delta）をそのまま好感度に加算する。
+
+        adjust_by_relay と違い、1回の上限はない（採点ポイントの合計を
+        そのまま使うため）。amount が 0 のときは何もせず None を返す。
+        日次上限やタスク利用状態は変えず、履歴（reason='debate'）に
+        理由を残すだけにする。チャンネルへの投稿は行わない。
+        """
+        if not isinstance(amount, int) or isinstance(amount, bool):
+            raise ValueError("増減値は整数を指定してください。")
+        if amount == 0:
+            return None
+        reason = (reason or "").strip() or "理由未指定"
+        if len(reason) > 200:
+            raise ValueError("理由は200文字以内にしてください。")
+        with self.db:
+            self._ensure(user_id)
+            row = self.db.execute(
+                "SELECT points FROM affinity WHERE user_id=?", (user_id,)).fetchone()
+            before = row["points"]
+            after = before + amount
+            # SQLiteが整数をREALへ変換して精度を落とさないようにする。
+            if not -(2**63) <= amount < 2**63 or not -(2**63) <= after < 2**63:
+                raise ValueError("増減値または調整後の好感度が大きすぎます。")
+            note = json.dumps({"source": "debate", "reason": reason},
+                              ensure_ascii=False)
+            self.db.execute("UPDATE affinity SET points=?,updated_at=? WHERE user_id=?",
+                            (after, now.isoformat(), user_id))
+            self.db.execute(
+                "INSERT INTO affinity_log (user_id,delta,reason,ref_id,note,day,created_at) "
+                "VALUES (?,?,'debate',NULL,?,?,?)",
                 (user_id, amount, note, self._today(now), now.isoformat()),
             )
         self._rank_cache.clear()
