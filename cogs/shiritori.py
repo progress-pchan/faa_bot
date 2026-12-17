@@ -104,6 +104,15 @@ def is_doubt_or_challenge(text: str) -> bool:
     return bool(DOUBT_RE.match(t) or CHALLENGE_RE.match(t))
 
 
+def is_reply_message(message) -> bool:
+    """何かのメッセージへのリプライなら True（用語判定の対象外）。
+
+    メンションの有無は関係ない。ダウト／チャレンジもリプライで
+    来るため、この除外が上位で効く。
+    """
+    return getattr(message, "reference", None) is not None
+
+
 def is_kana_only(text: str) -> bool:
     """ひらがなだけ、またはカタカナだけ（長音ー可）なら True。混在・他文字は False。"""
     t = (text or "").strip()
@@ -913,8 +922,9 @@ class Shiritori(commands.Cog):
         """連携先Claudeの「出すかどうか」の返信を待つ。
 
         返信は /relay/reply でアンカーへの返信としてそのまま投稿される。
-        素の用語（ひらがな・漢字・英語）なら消さずに残し、on_messageの
-        自分投稿の判定に任せる。目印だけ消して終わる。
+        リプライ形式の投稿は on_message の判定対象外のため、素の用語
+        （ひらがな・漢字・英語）でも消して通常投稿として出し直し、
+        on_messageの自分投稿の判定に任せる。目印も消して終わる。
         JSONで返ってきた場合は、用語だけを取り出してBotの用語として
         新たに投稿し直す（旧 kind の返信形式への互換。判定文を直接
         投稿するのではなく、on_messageの判定を通すため）。JSONから
@@ -963,7 +973,14 @@ class Shiritori(commands.Cog):
                         await self._delete_quietly(raw)
                         await self._delete_quietly(anchor)
                         return
-                    # 素の用語：消さずに残し、on_messageの判定に任せる
+                    # 素の用語：リプライ形式のままでは判定対象外になる
+                    # ため、消して通常投稿として出し直し、on_messageの
+                    # 判定に任せる。
+                    await self._delete_quietly(raw)
+                    try:
+                        await channel.send(raw_text)
+                    except discord.HTTPException:
+                        pass
                     await self._delete_quietly(anchor)
                     return
                 if item is not None and item.get("silent"):
@@ -1152,6 +1169,13 @@ class Shiritori(commands.Cog):
         if message.guild is None:
             return
         if message.channel.id != CHANNEL_ID:
+            return
+        # 何かのメッセージへのリプライは、メンションの有無に関係なく
+        # 用語回答ではないので判定しない（ダウト／チャレンジ含む）。
+        # Bot自身の用語投稿は通常投稿（リプライ形式ではない）なので
+        # 影響しない。リレー返信で来たBot用語は _watch_bot_decide が
+        # 通常投稿として出し直す。
+        if is_reply_message(message):
             return
         # 自分（Bot）名義の用語が投稿された場合も、ユーザーの回答と
         # 同じ流れで受付ける（読みを決め、仮記録して科目判定を
