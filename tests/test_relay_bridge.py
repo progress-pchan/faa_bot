@@ -261,6 +261,32 @@ class RelayServiceTests(unittest.IsolatedAsyncioTestCase):
                     author_id=7, author="質問者",
                     created_at="2026-12-08T15:00:00+09:00", wpm=bad)
 
+    def test_kyote_payload_eiken_format(self):
+        base = dict(scenario="テスト", section=None, difficulty=None,
+                    image=False, daily_pool=True, guild_id=None, channel_id=5,
+                    author_id=7, author="質問者",
+                    created_at="2026-12-18T10:00:00+09:00")
+        # 未指定は共通テスト形式で、part は入らない
+        payload = kyote_create_payload(**base)
+        self.assertEqual(payload["format"], "kyote")
+        self.assertNotIn("part", payload)
+        # 英検2級は第1部・第2部、準1級はPart 1〜3
+        for fmt, part in (("eiken2", "1"), ("eiken2", "2"),
+                          ("eiken_pre1", "1"), ("eiken_pre1", "2"),
+                          ("eiken_pre1", "3")):
+            payload = kyote_create_payload(**base, format=fmt, part=part)
+            self.assertEqual(payload["format"], fmt)
+            self.assertEqual(payload["part"], part)
+        # part 未指定の英検形式も受け付ける（生成側で選ぶ）
+        payload = kyote_create_payload(**base, format="eiken2")
+        self.assertNotIn("part", payload)
+        for kwargs in ({"format": "eiken2", "part": "3"},
+                       {"format": "kyote", "part": "1"},
+                       {"part": "1"},
+                       {"format": "eiken1"}):
+            with self.assertRaises(ValueError):
+                kyote_create_payload(**base, **kwargs)
+
     async def test_reply_posts_and_completes(self):
         await self.enqueue_and_claim()
         status, payload = await self.service.reply("100", "晴れです", "🔍")
