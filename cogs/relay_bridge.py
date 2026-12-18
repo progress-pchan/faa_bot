@@ -86,7 +86,8 @@ text, style_id?} を呼ぶ。/tts と同じ検証でジョブをキューへ入�
 
 Discordコマンド:
   /tts text:<文章> style:<番号（任意・既定10=雨晴はう ノーマル）>
-  /kyote create scenario:<大まかなシナリオ> section:<大問（任意）> difficulty:<難易度（任意）>
+  /kyote create scenario:<大まかなシナリオ> format:<形式（任意・共テ/英検2級/英検準1級）>
+                part:<英検のpart（任意）> section:<大問（任意）> difficulty:<難易度（任意）>
                 image:<図を使うか（任意）> daily_pool:<毎日配信候補に入れるか（任意・既定True）>
                 wpm:<読み上げ速度（任意・80〜300、既定は標準150）>
                 image_file:<問題と一緒に配信する画像1枚（任意）>
@@ -162,6 +163,18 @@ KYOTE_DEFAULT_WPM = 150       # 読み上げ速度の標準（wpm）。生成側
 KYOTE_WPM_MIN = 80            # /kyote create wpm の下限
 KYOTE_WPM_MAX = 300           # /kyote create wpm の上限
 KYOTE_SECTIONS = ("第1問A", "第1問B", "第2問", "第3問", "第4問A", "第4問B", "第5問", "第6問A", "第6問B")
+# /kyote create の形式。kyote=共通テスト、eiken2=英検2級、eiken_pre1=英検準1級
+KYOTE_FORMATS = (("共通テスト", "kyote"), ("英検2級", "eiken2"), ("英検準1級", "eiken_pre1"))
+# 英検形式の part。2級は第1部（会話）/第2部（文）、準1級はPart 1（会話）/Part 2（文）/Part 3（Real-Life）
+KYOTE_EIKEN_PARTS = {
+    "eiken2": ("1", "2"),
+    "eiken_pre1": ("1", "2", "3"),
+}
+KYOTE_PART_CHOICES = (
+    ("1（2級第1部・準1級Part 1 会話）", "1"),
+    ("2（2級第2部・準1級Part 2 文）", "2"),
+    ("3（準1級Part 3 Real-Life）", "3"),
+)
 KYOTE_DIFFICULTIES = ("易", "標準", "難")
 KYOTE_AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".opus", ".m4a"}
 KYOTE_MAX_AUDIO_BYTES = 8 * 1024 * 1024
@@ -297,18 +310,31 @@ def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str 
                          author_id, author: str, created_at: str,
                          attachments: list[dict] | None = None,
                          wpm: int | None = None,
-                         image_attachment: dict | None = None) -> dict:
+                         image_attachment: dict | None = None,
+                         format: str | None = None,
+                         part: str | None = None) -> dict:
     """`/kyote create` の入力を連携先へ渡す形に整える。
 
     wpm は読み上げ速度（words per minute）の任意指定。未指定なら
     payload に含めず、生成側の標準（KYOTE_DEFAULT_WPM）で読む。
     image_attachment は利用者が添付した画像1枚。あれば図を使う問題
     として扱い（image=True）、生成側はその画像を問題の図に使う。
+    format は問題形式（kyote / eiken2 / eiken_pre1、未指定は kyote）。
+    part は英検形式の部（2級は "1"/"2"、準1級は "1"/"2"/"3"）で、
+    英検形式で指定されたときだけ payload に含める。形式と part の
+    組み合わせが不正な場合は ValueError。
     """
+    fmt = format or "kyote"
+    if fmt not in {value for _, value in KYOTE_FORMATS}:
+        raise ValueError("bad format")
+    if part is not None:
+        if fmt == "kyote" or str(part) not in KYOTE_EIKEN_PARTS[fmt]:
+            raise ValueError("bad part for format")
     if wpm is not None and (isinstance(wpm, bool) or not isinstance(wpm, int)
                             or not KYOTE_WPM_MIN <= wpm <= KYOTE_WPM_MAX):
         raise ValueError("wpm out of range")
     payload = {
+        "format": fmt,
         "scenario": scenario.strip()[:KYOTE_MAX_SCENARIO_CHARS],
         "section": section or "auto",
         "difficulty": difficulty or "標準",
@@ -321,6 +347,8 @@ def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str 
         "created_at": created_at,
         "attachments": list(attachments or [])[:KYOTE_MAX_AUDIO_ATTACHMENTS],
     }
+    if part is not None:
+        payload["part"] = str(part)
     if wpm is not None:
         payload["wpm"] = int(wpm)
     if image_attachment is not None:
@@ -1833,10 +1861,12 @@ class RelayBridge(commands.Cog):
 
     @kyote.command(
         name="create",
-        description="大まかなシナリオから共テ仕様のオリジナル問題を作成します")
+        description="大まかなシナリオから共テ・英検仕様のオリジナル問題を作成します")
     @app_commands.describe(
         scenario="大まかなシナリオ（1000文字まで）",
-        section="大問（任意）",
+        format="形式（任意・既定は共通テスト）",
+        part="英検のpart（任意・英検形式のときだけ）",
+        section="大問（任意・共通テスト形式のときだけ）",
         difficulty="難易度（任意）",
         image="図やグラフを使う問題にするか（任意）",
         daily_pool="毎日配信の候補に入れるか（任意・既定は入れる）",
@@ -1846,10 +1876,14 @@ class RelayBridge(commands.Cog):
         audio2="音源2（任意・<BGM:2> / <Music:2> で参照）",
         audio3="音源3（任意・<BGM:3> / <Music:3> で参照）")
     @app_commands.choices(
+        format=[app_commands.Choice(name=name, value=value) for name, value in KYOTE_FORMATS],
+        part=[app_commands.Choice(name=name, value=value) for name, value in KYOTE_PART_CHOICES],
         section=[app_commands.Choice(name=name, value=name) for name in KYOTE_SECTIONS],
         difficulty=[app_commands.Choice(name=name, value=name) for name in KYOTE_DIFFICULTIES])
     async def kyote_create(self, interaction: discord.Interaction,
                            scenario: app_commands.Range[str, 1, KYOTE_MAX_SCENARIO_CHARS],
+                           format: str | None = None,
+                           part: str | None = None,
                            section: str | None = None,
                            difficulty: str | None = None,
                            image: bool = False,
@@ -1864,6 +1898,16 @@ class RelayBridge(commands.Cog):
                 "連携は現在無効です。", ephemeral=True)
             return
         scenario = (scenario or "").strip()
+        if part is not None and (format or "kyote") == "kyote":
+            await interaction.response.send_message(
+                "part は英検形式（format で英検2級・英検準1級）のときだけ指定できます。",
+                ephemeral=True)
+            return
+        if part is not None and part not in KYOTE_EIKEN_PARTS.get(format or "", ()):
+            await interaction.response.send_message(
+                "英検2級は part 1（第1部・会話）か 2（第2部・文）だけです。",
+                ephemeral=True)
+            return
         if not scenario:
             await interaction.response.send_message(
                 "シナリオが空です。", ephemeral=True)
@@ -1900,7 +1944,10 @@ class RelayBridge(commands.Cog):
             await interaction.response.send_message(message, ephemeral=True)
             return
         await interaction.response.defer()
-        ack = await interaction.followup.send("🎧 共テオリジナル問題を作成しています…")
+        format_label = dict((value, name) for name, value in KYOTE_FORMATS).get(
+            format or "kyote", "共通テスト")
+        ack = await interaction.followup.send(
+            f"🎧 {format_label}オリジナル問題を作成しています…")
         payload = kyote_create_payload(
             scenario=scenario,
             section=section,
@@ -1914,7 +1961,9 @@ class RelayBridge(commands.Cog):
             created_at=datetime.now(JST).isoformat(),
             attachments=attachments,
             wpm=wpm,
-            image_attachment=image_attachment)
+            image_attachment=image_attachment,
+            format=format,
+            part=part)
         if not await self.enqueue_kyote_create(ack, payload):
             await ack.edit(content="受け付けに失敗しました。少し待ってからもう一度試してください。")
 
