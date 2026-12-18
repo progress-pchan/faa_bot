@@ -13,7 +13,8 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cogs import shiritori as shiritori_mod
-from cogs.shiritori import (BOT_DECIDE_KIND, DAILY_KIND, JUDGE_KIND,
+from cogs.shiritori import (BOT_DECIDE_KIND, DAILY_ANCHOR_TEXT, DAILY_KIND,
+                            JUDGE_KIND,
                             Shiritori, ShiritoriStore,
                             build_bot_decide_task_content,
                             build_daily_affinity_task_content,
@@ -316,6 +317,10 @@ class BotDecideTests(unittest.TestCase):
         self.assertTrue(is_bot_output("❌ 前の語の末尾と合いません"))
         self.assertTrue(is_bot_output("🤔 判定中…"))
         self.assertTrue(is_bot_output("🤖 30分止まったので、ぼくが出します"))
+        # PR #89 の合格メンションと21時の好感度判定アンカーも判定対象外
+        self.assertTrue(is_bot_output(
+            "<@42> ✅判定に合格しました\n意味に嘘が含まれていればダウト！"))
+        self.assertTrue(is_bot_output(DAILY_ANCHOR_TEXT))
         # 用語そのものは判定対象
         self.assertFalse(is_bot_output("さんすう"))
         self.assertFalse(is_bot_output("算数"))
@@ -1335,6 +1340,20 @@ class SelfJudgeWatchTests(unittest.IsolatedAsyncioTestCase):
             '{"verdict": "ok", "subject": "数学", "meaning": "数の計算や図形を扱う学問"}')
         # Bot自身の用語では、投稿者（Bot自身）へのメンションは送らない
         msg.channel.send.assert_not_awaited()
+
+    async def test_ok_mention_message_is_not_judged_as_answer(self):
+        # PR #89 の合格メンション自体が Botの用語回答として判定されないこと。
+        # 修正前は is_bot_output がこの文面を弾かず、_handle_self_term に
+        # 入って読み解決・仮記録・判定依頼まで進んでいた。
+        msg = fake_message(
+            "<@42> ✅判定に合格しました\n意味に嘘が含まれていればダウト！",
+            author_id=1)
+        msg.author.bot = True
+        await self.cog.on_message(msg)
+        msg.add_reaction.assert_not_awaited()
+        msg.reply.assert_not_awaited()
+        self.assertEqual(self.cog._judge_tasks, [])
+        self.assertIsNone(self.cog.store.data.get("last_term"))
 
     async def test_ng_sends_new_message_without_penalty(self):
         msg, placeholder, raw = await self._self_term_and_await_judgement(
