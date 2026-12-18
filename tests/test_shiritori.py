@@ -4,7 +4,7 @@ import json
 import sys
 import unittest
 import unittest.mock
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,8 +13,10 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cogs import shiritori as shiritori_mod
-from cogs.shiritori import (BOT_DECIDE_KIND, JUDGE_KIND, Shiritori,
-                            ShiritoriStore, build_bot_decide_task_content,
+from cogs.shiritori import (BOT_DECIDE_KIND, DAILY_KIND, JUDGE_KIND,
+                            Shiritori, ShiritoriStore,
+                            build_bot_decide_task_content,
+                            build_daily_affinity_task_content,
                             build_judge_task_content,
                             build_reading_prompt, dictionary_reading,
                             effective_last_kana, english_reading,
@@ -483,6 +485,19 @@ class StoreTests(unittest.TestCase):
         store.record_word("さんすう", "算数", "", 42)
         self.assertFalse(store.correct_word_reading("さんすう", "さんすう", 42))
         self.assertFalse(store.correct_word_reading("", "さんすう", 42))
+
+    def test_daily_affinity_sent_mark_is_persisted(self):
+        store = ShiritoriStore(self.path, self.backup)
+        self.assertFalse(store.is_daily_affinity_sent("2026-12-10"))
+        store.mark_daily_affinity_sent("2026-12-10", 777, "auto")
+        self.assertTrue(store.is_daily_affinity_sent("2026-12-10"))
+        self.assertFalse(store.is_daily_affinity_sent("2026-12-11"))
+        # 再読み込みでも送信済みが残る（二重送信防止）
+        reloaded = ShiritoriStore(self.path, self.backup)
+        self.assertTrue(reloaded.is_daily_affinity_sent("2026-12-10"))
+        self.assertEqual(
+            reloaded.data["daily_affinity_sent"]["2026-12-10"]["via"],
+            "auto")
 
     def test_correct_ng_overwrites_last_term_and_removes_penalty(self):
         # ng判定の後にしりとりが先へ進んでいても、チャレンジ成功で
@@ -1364,6 +1379,224 @@ class SelfJudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_message(msg)
         self.assertEqual(self.cog._judge_tasks, [])
         self.assertEqual(msg.reply.await_count, 1)
+
+
+def fake_interaction(admin=True):
+    perms = SimpleNamespace(administrator=admin)
+    user = SimpleNamespace(id=99, guild_permissions=perms)
+    response = SimpleNamespace(send_message=AsyncMock(return_value=None))
+    return SimpleNamespace(user=user, response=response)
+
+
+class DailyAffinityTests(unittest.IsolatedAsyncioTestCase):
+    """毎日の好感度判定（21時・知人のMuse）の自動送信と管理者コマンド。"""
+
+    def setUp(self):
+        self.tmp = Path(__file__).resolve().parent / "tmp_shiritori_test6"
+        self.tmp.mkdir(exist_ok=True)
+        store = ShiritoriStore(self.tmp / "state.json",
+                               self.tmp / "state_backup.json")
+        self.bot = fake_bot()
+        self.channel = fake_channel()
+        self.bot.get_channel = lambda channel_id: self.channel
+        self.bot.fetch_channel = AsyncMock(return_value=self.channel)
+        self.bot.wait_until_ready = AsyncMock(return_value=None)
+        self.relay = fake_relay()
+        self.bot.get_cog = lambda name: self.relay if name == "RelayBridge" else None
+        self.cog = Shiritori(self.bot, store=store)
+        self.cog._groq_json = AsyncMock(return_value={"kana": "さんすう"})
+        self._patch_poll = unittest.mock.patch.object(
+            shiritori_mod, "DAILY_WATCH_POLL_SECONDS", 0.01)
+        self._patch_poll.start()
+        self._patch_timeout = unittest.mock.patch.object(
+            shiritori_mod, "DAILY_WATCH_TIMEOUT_SECONDS", 0.05)
+        self._patch_timeout.start()
+
+    def tearDown(self):
+        self._patch_poll.stop()
+        self._patch_timeout.stop()
+        for p in self.tmp.iterdir():
+            p.unlink()
+        self.tmp.rmdir()
+
+    def _seed_day(self, day="2026-12-10"):
+        """その日の送信記録を作る（文系ユーザーの数学用語＋ダメな用語1件）。"""
+        when = datetime.fromisoformat(f"{day}T12:00:00+09:00")
+        self.cog.store.set_field(42, "文系")
+        self.cog.store.record_word("さんすう", "算数", "数学", 42, now=when)
+        self.cog.store.record_penalty(42, "へんなことば",
+                                      "受験に出てこない言葉です", now=when)
+
+    async def _await_watch_tasks(self):
+        for task in list(self.cog._daily_watch_tasks):
+            await task
+
+    def test_task_content_has_date_users_and_penalties(self):
+        summary = {"42": {"field": "文系", "subjects": ["数学"],
+                          "terms": ["さんすう"],
+                          "penalties": [{"term": "へんなことば",
+                                         "reason": "受験に出てこない言葉です"}]}}
+        content = build_daily_affinity_task_content("2026-12-10", summary)
+        self.assertIn("対象日: 2026-12-10", content)
+        self.assertIn("<@42>", content)
+        self.assertIn("文系", content)
+        self.assertIn("数学", content)
+        self.assertIn("さんすう", content)
+        self.assertIn("へんなことば", content)
+        self.assertIn("受験に出てこない言葉です", content)
+        # 判定ルールと反映方法が本文自体に書かれている
+        self.assertIn("しりとり 2026-12-10分", content)
+        self.assertIn("±200", content)
+        self.assertIn("/relay/affinity-adjust", content)
+        self.assertIn("/relay/result", content)
+        self.assertIn("/relay/silent", content)
+        self.assertIn("/relay/reply は使わないでください", content)
+
+    async def test_send_sends_and_marks_sent(self):
+        self._seed_day()
+        status = await self.cog._send_daily_affinity(
+            date(2026, 12, 10), via="auto")
+        self.assertEqual(status, "sent")
+        self.channel.send.assert_awaited_once()
+        self.assertIn("21時の好感度判定",
+                      self.channel.send.await_args.args[0])
+        self.relay.enqueue_task.assert_awaited_once()
+        args = self.relay.enqueue_task.await_args.args
+        self.assertEqual(args[0], self.channel._anchor)
+        self.assertEqual(args[1], DAILY_KIND)
+        self.assertIn("2026-12-10", args[2])
+        self.assertIn("<@42>", args[2])
+        self.assertTrue(
+            self.cog.store.is_daily_affinity_sent("2026-12-10"))
+        # 待ち受けはタイムアウトでアンカーを消し、遅れてきた増減を止める
+        await self._await_watch_tasks()
+        self.relay.mark_fallback_done.assert_awaited_once_with(777)
+        self.channel._anchor.delete.assert_awaited_once()
+
+    async def test_send_empty_day_sends_nothing(self):
+        status = await self.cog._send_daily_affinity(
+            date(2026, 12, 10), via="auto")
+        self.assertEqual(status, "empty")
+        self.channel.send.assert_not_awaited()
+        self.relay.enqueue_task.assert_not_awaited()
+        self.assertFalse(
+            self.cog.store.is_daily_affinity_sent("2026-12-10"))
+
+    async def test_send_twice_is_blocked(self):
+        self._seed_day()
+        first = await self.cog._send_daily_affinity(
+            date(2026, 12, 10), via="auto")
+        second = await self.cog._send_daily_affinity(
+            date(2026, 12, 10), via="command")
+        self.assertEqual(first, "sent")
+        self.assertEqual(second, "already_sent")
+        self.assertEqual(self.relay.enqueue_task.await_count, 1)
+        await self._await_watch_tasks()
+
+    async def test_send_no_relay_sends_nothing(self):
+        self._seed_day()
+        self.relay.enabled = False
+        status = await self.cog._send_daily_affinity(
+            date(2026, 12, 10), via="auto")
+        self.assertEqual(status, "no_relay")
+        self.channel.send.assert_not_awaited()
+        self.relay.enqueue_task.assert_not_awaited()
+        self.assertFalse(
+            self.cog.store.is_daily_affinity_sent("2026-12-10"))
+
+    async def test_send_enqueue_failure_is_not_marked(self):
+        self._seed_day()
+        self.relay.enqueue_task = AsyncMock(return_value=False)
+        status = await self.cog._send_daily_affinity(
+            date(2026, 12, 10), via="auto")
+        self.assertEqual(status, "failed")
+        self.channel._anchor.delete.assert_awaited_once()
+        self.assertFalse(
+            self.cog.store.is_daily_affinity_sent("2026-12-10"))
+        self.assertEqual(self.cog._daily_watch_tasks, [])
+
+    async def test_watch_done_deletes_anchor_without_fallback(self):
+        self._seed_day()
+        self.relay.queue.get = AsyncMock(return_value={
+            "state": "done", "result": {"adjusted": ["42"]}})
+        await self.cog._send_daily_affinity(date(2026, 12, 10), via="auto")
+        await self._await_watch_tasks()
+        self.channel._anchor.delete.assert_awaited_once()
+        self.relay.mark_fallback_done.assert_not_awaited()
+
+    async def test_watch_silent_deletes_anchor_without_fallback(self):
+        self._seed_day()
+        self.relay.queue.get = AsyncMock(return_value={
+            "state": "done", "silent": True})
+        await self.cog._send_daily_affinity(date(2026, 12, 10), via="auto")
+        await self._await_watch_tasks()
+        self.channel._anchor.delete.assert_awaited_once()
+        self.relay.mark_fallback_done.assert_not_awaited()
+
+    async def _call_command(self, interaction, day=None):
+        await self.cog.shiritori_daily_affinity.callback(
+            self.cog, interaction, day=day)
+
+    async def test_command_non_admin_sends_nothing(self):
+        self._seed_day()
+        interaction = fake_interaction(admin=False)
+        await self._call_command(interaction, day="2026-12-10")
+        self.relay.enqueue_task.assert_not_awaited()
+        interaction.response.send_message.assert_awaited_once()
+        args, kwargs = interaction.response.send_message.await_args
+        self.assertIn("管理者だけが使えます", args[0])
+        self.assertTrue(kwargs.get("ephemeral"))
+
+    async def test_command_admin_sends_today(self):
+        self._seed_day()
+        interaction = fake_interaction(admin=True)
+        await self._call_command(interaction, day="2026-12-10")
+        self.relay.enqueue_task.assert_awaited_once()
+        args = self.relay.enqueue_task.await_args.args
+        self.assertEqual(args[1], DAILY_KIND)
+        interaction.response.send_message.assert_awaited_once()
+        args, kwargs = interaction.response.send_message.await_args
+        self.assertIn("送りました", args[0])
+        self.assertTrue(kwargs.get("ephemeral"))
+        await self._await_watch_tasks()
+
+    async def test_command_admin_already_sent_is_not_resent(self):
+        self._seed_day()
+        first = fake_interaction(admin=True)
+        await self._call_command(first, day="2026-12-10")
+        second = fake_interaction(admin=True)
+        await self._call_command(second, day="2026-12-10")
+        self.assertEqual(self.relay.enqueue_task.await_count, 1)
+        args, kwargs = second.response.send_message.await_args
+        self.assertIn("すでに送信済みです", args[0])
+        self.assertTrue(kwargs.get("ephemeral"))
+        await self._await_watch_tasks()
+
+    async def test_command_admin_empty_day(self):
+        interaction = fake_interaction(admin=True)
+        await self._call_command(interaction, day="2026-12-10")
+        self.relay.enqueue_task.assert_not_awaited()
+        args, kwargs = interaction.response.send_message.await_args
+        self.assertIn("送信記録がないため送りませんでした", args[0])
+        self.assertTrue(kwargs.get("ephemeral"))
+
+    async def test_command_admin_bad_date(self):
+        self._seed_day()
+        interaction = fake_interaction(admin=True)
+        await self._call_command(interaction, day="12/10")
+        self.relay.enqueue_task.assert_not_awaited()
+        args, kwargs = interaction.response.send_message.await_args
+        self.assertIn("YYYY-MM-DD", args[0])
+        self.assertTrue(kwargs.get("ephemeral"))
+
+    async def test_command_admin_past_day(self):
+        self._seed_day(day="2026-12-09")
+        interaction = fake_interaction(admin=True)
+        await self._call_command(interaction, day="2026-12-09")
+        self.relay.enqueue_task.assert_awaited_once()
+        args, kwargs = interaction.response.send_message.await_args
+        self.assertIn("2026-12-09分の好感度判定を送りました", args[0])
+        await self._await_watch_tasks()
 
 
 if __name__ == "__main__":
