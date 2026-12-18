@@ -1121,6 +1121,13 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("算数", args[2])
         self.assertIn("さんすう", args[2])
 
+    async def test_ok_sends_mention_message(self):
+        msg, placeholder, raw = await self._answer_and_await_judgement(
+            '{"verdict": "ok", "subject": "数学", "meaning": "数の計算や図形を扱う学問"}')
+        # 目印の編集とは別に、投稿者へのメンション付きで合格を送る
+        msg.channel.send.assert_awaited_once_with(
+            "<@42> ✅判定に合格しました\n意味に嘘が含まれていればダウト！")
+
     async def test_ok_from_saved_result_without_post(self):
         # /relay/result 経由：判定JSONはチャンネルに投稿されず、
         # 項目に保存された result から直接判定が適用される
@@ -1178,6 +1185,11 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.cog.store.is_duplicate("さんすう"))
         # しりとりは進んだまま（巻き戻さない）
         self.assertEqual(self.cog.store.data["last_term"], "さんすう")
+
+    async def test_ng_sends_no_mention_message(self):
+        msg, placeholder, raw = await self._answer_and_await_judgement(
+            '{"verdict": "ng", "reason": "受験に出てこない言葉です"}')
+        msg.channel.send.assert_not_awaited()
 
     async def test_no_reply_leaves_placeholder(self):
         msg, placeholder, raw = self._setup_answer(
@@ -1302,6 +1314,12 @@ class SelfJudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("さんすう", args[2])
         self.assertIn("Bot", args[2])
         self.assertIn("Bot自身の用語です", args[2])
+
+    async def test_ok_sends_no_mention_message_for_bot_term(self):
+        msg, placeholder, raw = await self._self_term_and_await_judgement(
+            '{"verdict": "ok", "subject": "数学", "meaning": "数の計算や図形を扱う学問"}')
+        # Bot自身の用語では、投稿者（Bot自身）へのメンションは送らない
+        msg.channel.send.assert_not_awaited()
 
     async def test_ng_sends_new_message_without_penalty(self):
         msg, placeholder, raw = await self._self_term_and_await_judgement(
