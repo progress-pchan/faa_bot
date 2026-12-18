@@ -1037,6 +1037,8 @@ class Shiritori(commands.Cog):
         """連携先Claudeの科目判定の返信を待つ。
 
         ok なら目印メッセージを編集して判定結果（意味つき）を出し、✅ を付ける。
+        さらに投稿者へのメンション付きで合格メッセージを別途送る。
+        Bot自身の用語のときは送らない。
         ng なら目印を消し、❌ のメッセージを新たに送る。ユーザー回答の
         ときは21時の減点に記録するが、Bot自身の用語のときは減点しない
         （Botに好感度はない）。用語は重複チェックの記録に残したまま。
@@ -1103,6 +1105,13 @@ class Shiritori(commands.Cog):
                             prev_kana=prev_kana))
                     except discord.HTTPException:
                         pass
+                    if not by_bot:
+                        try:
+                            await channel.send(
+                                f"<@{user_message.author.id}> ✅判定に合格しました\n"
+                                "意味に嘘が含まれていればダウト！")
+                        except discord.HTTPException:
+                            pass
                     await self._react(placeholder, "✅")
                     return
                 if judged["verdict"] == "ng":
