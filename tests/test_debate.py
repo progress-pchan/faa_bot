@@ -19,7 +19,8 @@ from cogs.debate import (
     BOT_ANSWER_ANCHOR_TEXT, BOT_ANSWER_KIND, CONTEXT_MESSAGES,
     JAPANESE_RATIO_THRESHOLD, MAX_MESSAGE_CHARS, SCORING_POINT_NAMES,
     SECTION_MAX_COUNT, SECTION_MIN_COUNT, Debate, DebateStore,
-    build_bot_answer_task_content, build_score_task_content,
+    build_bot_answer_task_content, build_score_prompt,
+    build_score_task_content,
     format_accept_reply, format_score_entry, format_section_scores,
     format_totals, japanese_ratio, parse_score_reply, random_section_count,
     reaction_for, split_message, validate_answer,
@@ -53,32 +54,31 @@ class JapaneseRatioTests(unittest.TestCase):
 class ValidateAnswerTests(unittest.TestCase):
     def test_valid_english(self):
         self.assertIsNone(validate_answer(
-            "I think school uniforms should be abolished.", is_reply=False))
+            "I think school uniforms should be abolished."))
 
-    def test_reply(self):
-        self.assertEqual(validate_answer("I agree with you.", is_reply=True),
-                         "reply")
+    def test_reply_counts(self):
+        # リプライも有効回答として数える
+        self.assertIsNone(validate_answer("I agree with you."))
 
-    def test_hyphen_half_width(self):
-        self.assertEqual(validate_answer("well-known fact", is_reply=False),
-                         "hyphen")
+    def test_hyphen_half_width_counts(self):
+        self.assertIsNone(validate_answer("well-known fact"))
 
-    def test_hyphen_full_width(self):
-        self.assertEqual(validate_answer("よくある－話です", is_reply=False),
-                         "hyphen")
+    def test_hyphen_full_width_counts(self):
+        self.assertIsNone(validate_answer("test－case"))
 
     def test_japanese_heavy(self):
-        self.assertEqual(validate_answer("これは日本語の発言です", is_reply=False),
+        self.assertEqual(validate_answer("これは日本語の発言です"),
                          "japanese")
 
     def test_empty(self):
-        self.assertEqual(validate_answer("", is_reply=False), "empty")
-        self.assertEqual(validate_answer("   ", is_reply=False), "empty")
+        self.assertEqual(validate_answer(""), "empty")
+        self.assertEqual(validate_answer("   "), "empty")
 
-    def test_little_japanese_ok(self):
-        # 日本語が少し混ざる程度（3割未満）なら有効
-        self.assertIsNone(validate_answer(
-            "I think this is good すごい idea for everyone.", is_reply=False))
+    def test_any_japanese_invalid(self):
+        # 日本語が1文字でも含まれれば無効（割合は関係ない）
+        self.assertEqual(validate_answer(
+            "I think this is good すごい idea for everyone."), "japanese")
+        self.assertEqual(validate_answer("I agree あ"), "japanese")
 
 
 class ReactionForTests(unittest.TestCase):
@@ -95,20 +95,17 @@ class ReactionForTests(unittest.TestCase):
 
 
 class AcceptReplyTests(unittest.TestCase):
-    def test_no_count_when_many_remain(self):
-        text = format_accept_reply(1, 5)
-        self.assertTrue(text.startswith("✅セクション1\n"))
+    def test_format(self):
+        text = format_accept_reply(1, 3)
+        self.assertEqual(
+            text,
+            "✅回答を受け付けました。\n"
+            "セクション1 / 3\n"
+            "-# 採点はセクション終了後送られます")
         self.assertNotIn("残り", text)
-        self.assertIn("-# 採点はセクション終了後送られます", text)
 
-    def test_count_shown_when_two_remain(self):
-        self.assertIn("（残り2回）", format_accept_reply(2, 2))
-
-    def test_count_shown_when_one_remains(self):
-        self.assertIn("（残り1回）", format_accept_reply(2, 1))
-
-    def test_no_count_when_zero_remain(self):
-        self.assertNotIn("残り", format_accept_reply(2, 0))
+    def test_shows_section_and_total(self):
+        self.assertIn("セクション2 / 5", format_accept_reply(2, 5))
 
 
 class RandomSectionCountTests(unittest.TestCase):
@@ -131,10 +128,29 @@ class ParseScoreReplyTests(unittest.TestCase):
                         {"name": "具体例や根拠がある", "points": 2}],
             "comment": "良い発言"})
         self.assertEqual(parsed, {
-            "stance": "pro", "delta": 3,
+            "stance": "pro", "stance_label": "", "delta": 3,
             "applied": [{"name": "文法・スペルが正しい", "points": 1},
                         {"name": "具体例や根拠がある", "points": 2}],
             "comment": "良い発言", "correction": ""})
+
+    def test_stance_label_kept(self):
+        parsed = parse_score_reply({
+            "stance": "pro", "stance_label": "制服廃止派", "delta": 3,
+            "applied": [], "comment": ""})
+        self.assertEqual(parsed["stance_label"], "制服廃止派")
+        self.assertEqual(parsed["stance"], "pro")
+
+    def test_stance_label_defaults_to_empty(self):
+        parsed = parse_score_reply({"stance": "pro", "delta": 0})
+        self.assertEqual(parsed["stance_label"], "")
+
+    def test_stance_label_non_string_becomes_empty(self):
+        parsed = parse_score_reply(
+            {"stance": "pro", "delta": 0, "stance_label": 123})
+        self.assertEqual(parsed["stance_label"], "")
+        parsed = parse_score_reply(
+            {"stance": "pro", "delta": 0, "stance_label": "  制服廃止派  "})
+        self.assertEqual(parsed["stance_label"], "制服廃止派")
 
     def test_applied_plain_string_becomes_points_none(self):
         parsed = parse_score_reply({
@@ -245,6 +261,23 @@ class FormatScoreEntryTests(unittest.TestCase):
         self.assertEqual(lines[1], "採点なし")
         self.assertIn("「Hello.」", text)
 
+    def test_stance_label_replaces_label_but_not_emoji(self):
+        text = format_score_entry({
+            "user_id": 111, "content": "I think uniforms are expensive.",
+            "score": {"stance": "pro", "stance_label": "制服廃止派",
+                      "delta": 3, "applied": [], "comment": "",
+                      "correction": ""}})
+        lines = text.split("\n")
+        self.assertEqual(lines[0], "**🔵 <@111> : 制服廃止派**")
+
+    def test_empty_stance_label_uses_default_label(self):
+        text = format_score_entry({
+            "user_id": 111, "content": "Hi.",
+            "score": {"stance": "con", "stance_label": "", "delta": 0,
+                      "applied": [], "comment": "", "correction": ""}})
+        lines = text.split("\n")
+        self.assertEqual(lines[0], "**🔴 <@111> : 反対**")
+
     def test_unknown_point_name_shown_without_value(self):
         text = format_score_entry({
             "user_id": 111, "content": "Hi.",
@@ -300,13 +333,17 @@ class FormatTotalsTests(unittest.TestCase):
     def test_sorted_by_delta_desc(self):
         text = format_totals({"111": 5, "222": 20, "333": -3})
         lines = text.split("\n")
-        self.assertEqual(lines[0], "🏁 ディベート終了！合計好感度増減")
-        self.assertEqual(lines[1], "<@222> +20")
-        self.assertEqual(lines[2], "<@111> +5")
-        self.assertEqual(lines[3], "<@333> -3")
+        self.assertEqual(lines[0], "# ディベート終了！")
+        self.assertEqual(lines[1], "### 合計好感度増減")
+        self.assertEqual(lines[2], "<@222> +20")
+        self.assertEqual(lines[3], "<@111> +5")
+        self.assertEqual(lines[4], "<@333> -3")
 
     def test_empty(self):
-        self.assertIn("ありませんでした", format_totals({}))
+        text = format_totals({})
+        self.assertIn("ありませんでした", text)
+        self.assertTrue(text.startswith(
+            "# ディベート終了！\n### 合計好感度増減\n"))
 
 
 class ScoringPointsTests(unittest.TestCase):
@@ -338,6 +375,18 @@ class BuildScoreTaskContentTests(unittest.TestCase):
             "Theme?", "Hello.", "Taro", [], [])
         self.assertNotIn("直前の発言", content)
         self.assertNotIn("これまでの発言", content)
+
+    def test_asks_for_stance_label(self):
+        content = build_score_task_content(
+            "Theme?", "Hello.", "Taro", [], [])
+        self.assertIn("stance_label", content)
+        self.assertIn("テーマに適した立場名", content)
+
+    def test_score_prompt_asks_for_stance_label(self):
+        prompt = build_score_prompt(
+            "Theme?", "Hello.", "Taro", [], [])
+        self.assertIn("stance_label", prompt)
+        self.assertIn("テーマに適した立場名", prompt)
 
 
 class DebateStoreTests(unittest.TestCase):
@@ -525,36 +574,82 @@ class HandleMessageTests(unittest.IsolatedAsyncioTestCase):
         await self.cog._handle_message(message)
         message.add_reaction.assert_awaited_once_with("✅")
         reply_text = message.reply.await_args.args[0]
-        self.assertTrue(reply_text.startswith("✅セクション1\n"))
-        self.assertNotIn("残り", reply_text)
+        self.assertEqual(
+            reply_text,
+            "✅回答を受け付けました。\n"
+            "セクション1 / 1\n"
+            "-# 採点はセクション終了後送られます")
         self.assertEqual(self.store.current()["section_count"], 1)
 
-    async def test_remaining_shown_when_two_and_one_left(self):
-        self.store.start_battle("Theme?", 1, 777, 1, target=3)
-        first = self._message("First valid answer here.", message_id=1001)
-        await self.cog._handle_message(first)
-        reply_text = first.reply.await_args.args[0]
-        self.assertIn("（残り2回）", reply_text)
-        second = self._message("Second valid answer here.", message_id=1002)
-        await self.cog._handle_message(second)
-        reply_text = second.reply.await_args.args[0]
-        self.assertIn("（残り1回）", reply_text)
-
-    async def test_hyphen_is_silently_ignored(self):
+    async def test_hyphen_counts_as_answer(self):
         self.store.start_battle("Theme?", 1, 777, 1, target=5)
         message = self._message("well-known fact here", message_id=1001)
         await self.cog._handle_message(message)
-        message.add_reaction.assert_not_called()
-        message.reply.assert_not_called()
-        self.assertEqual(self.store.current()["section_count"], 0)
+        message.add_reaction.assert_awaited_once_with("✅")
+        message.reply.assert_awaited_once()
+        self.assertEqual(self.store.current()["section_count"], 1)
 
-    async def test_reply_is_silently_ignored(self):
+    async def test_reply_counts_as_answer(self):
         self.store.start_battle("Theme?", 1, 777, 1, target=5)
         message = self._message("I agree with you.", message_id=1001,
                                 is_reply=True)
         await self.cog._handle_message(message)
-        message.add_reaction.assert_not_called()
+        message.add_reaction.assert_awaited_once_with("✅")
+        message.reply.assert_awaited_once()
+        self.assertEqual(self.store.current()["section_count"], 1)
+
+    async def test_any_japanese_gets_cross(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        message = self._message("I agree すごい", message_id=1001)
+        await self.cog._handle_message(message)
+        message.add_reaction.assert_awaited_once_with("❌")
         self.assertEqual(self.store.current()["section_count"], 0)
+
+    async def test_section_end_message_sent_once(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=1)
+        message = self._message("Only answer in this section.",
+                                message_id=1001)
+        await self.cog._handle_message(message)
+        self.assertTrue(self.store.current()["awaiting_scores"])
+        self.channel.send.assert_awaited_once_with(
+            "# セクション1終了\n採点しています。")
+
+    async def test_start_battle_message_format(self):
+        await self.cog._start_battle(
+            self.channel, "Should uniforms be abolished?", 2, 1)
+        self.channel.send.assert_awaited_once_with(
+            "# DEBATE STARTS\n"
+            "テーマ:\n"
+            "**Should uniforms be abolished?**\n"
+            "\n"
+            "2セクション行います。\n"
+            "1セクション、5～8発言")
+
+    async def test_next_section_message_format(self):
+        battle = self.store.start_battle("Theme?", 2, 777, 1, target=1)
+        self.store.record_answer(
+            1001, 111, "I think uniforms are expensive.")
+        self.store.set_score(1001, {
+            "stance": "pro", "delta": 3,
+            "applied": [], "comment": "", "correction": ""})
+        with patch("cogs.debate.NEXT_SECTION_DELAY_SECONDS", 0):
+            await self.cog._post_section_results(
+                self.channel, battle["run_id"])
+        texts = [c.args[0] for c in self.channel.send.call_args_list]
+        self.assertIn("# セクション2開始\n（テーマ：Theme?）", texts)
+
+    async def test_cog_load_resumes_awaiting_scores(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=1)
+        self.store.record_answer(1001, 111, "Only answer.")
+        self.assertTrue(self.store.current()["awaiting_scores"])
+        self.bot.wait_until_ready = AsyncMock(return_value=None)
+        await self.cog.cog_load()
+        try:
+            self.assertIsNotNone(self.cog._resume_task)
+            await asyncio.sleep(0.05)
+            self.assertIsNotNone(self.cog._section_task)
+        finally:
+            await self.cog.cog_unload()
 
     async def test_japanese_heavy_gets_cross(self):
         self.store.start_battle("Theme?", 1, 777, 1, target=5)
@@ -672,7 +767,7 @@ class HandleMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[0], 111)
         self.assertEqual(args[1], 3)
         totals = [c.args[0] for c in self.channel.send.call_args_list
-                  if c.args[0].startswith("🏁")]
+                  if c.args[0].startswith("# ディベート終了！")]
         self.assertEqual(len(totals), 1)
         self.assertIn("<@111>", totals[0])
         self.assertNotIn("<@999>", totals[0])
