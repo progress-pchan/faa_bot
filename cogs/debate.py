@@ -5,11 +5,13 @@
 
 - テーマについて英語で自由に発言する。立場は決めない。
 - 1セクションは 5〜8回（ランダム）の有効回答。回数は最初から表記しない。
-- 有効回答には ✅ を付け、返信で「✅セクションX」と
-  「-# 採点はセクション終了後送られます」を送る。残り2回・1回の
-  ときだけ残り回数を括弧で付ける。
-- リプライ・ハイフンを含むものは数えないだけ（❌なし）。
-  日本語が多いもの・添付だけ・空メッセージには ❌ を付ける。
+- 有効回答には ✅ を付け、返信で「✅回答を受け付けました。」と
+  「セクションX / Y」（X は現在のセクション番号、Y は総セクション数）と
+  「-# 採点はセクション終了後送られます」を送る。
+- リプライもハイフンを含むものも有効回答として数える。
+  日本語が1文字でも含まれるもの・添付だけ・空メッセージは無効で、
+  日本語・空メッセージには ❌ を付ける。
+- セクション終了時には「# セクションX終了」「採点しています。」を送る。
 - 有効回答が届いたらすぐ採点タスクを連携先Claudeにリレーで送る
   （kind: debate_score）。タスクにはテーマ・対象メッセージ1件・
   直前の発言（最大3件）・その人のそのセクションでのこれまでの
@@ -22,6 +24,12 @@
   好感度に加算する（上限・下限なし）。投稿から3秒後に次の
   セクションを開始する。全セクション終了後は全員分の合計好感度
   増減を投稿して対戦終了。キューに次の対戦があれば自動で開始する。
+- 採点結果の立場表示は、テーマに適した立場名を stance_label で
+  返す。stance_label があれば表示ラベルをそれに置き換え、
+  なければ従来の賛成／反対／中立／不明を使う。絵文字は stance
+  （pro / con / neutral / unknown）のものを使う。
+- Botの再起動で採点待ちの対戦が残っていたら、起動時に未採点の
+  各発言の待ち受けとセクション投稿タスクを作り直す。
 - `/debate say` で Bot 自身に回答させることもできる（開始者か管理者だけ）。
   Bot の回答もユーザーと同じように受け付けて採点するが、好感度は変えない。
 - 対戦中は知人Museへの Bot 回答の依頼（kind: debate_bot_answer）を
@@ -66,7 +74,7 @@ NEXT_SECTION_DELAY_SECONDS = 3
 DEFAULT_DEBATE_CHANNEL_ID = 1582992330380541983
 BOT_ANSWER_KIND = "debate_bot_answer"
 BOT_ANSWER_POLL_SECONDS = 20
-BOT_ANSWER_ANCHOR_TEXT = "💬 Botの回答待ち（知人Muse用）"
+BOT_ANSWER_ANCHOR_TEXT = "💬 Pちゃんが考え中…"
 
 SECTION_MIN_COUNT = 5
 SECTION_MAX_COUNT = 8
@@ -124,7 +132,6 @@ STANCE_EMOJI = {"pro": "🔵", "con": "🔴", "neutral": "🟢", "unknown": "❓
 STANCE_LABEL = {"pro": "賛成", "con": "反対", "neutral": "中立", "unknown": "不明"}
 
 JAPANESE_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
-HYPHENS = ("-", "－")
 
 
 def japanese_ratio(text: str) -> float:
@@ -135,26 +142,23 @@ def japanese_ratio(text: str) -> float:
     return len(JAPANESE_RE.findall(t)) / len(t)
 
 
-def validate_answer(text: str, *, is_reply: bool) -> str | None:
+def validate_answer(text: str) -> str | None:
     """有効回答なら None、無効なら理由を返す。
 
-    理由は "reply"（リプライ）・"hyphen"（ハイフン含み）・
-    "japanese"（日本語が多い）・"empty"（空・添付だけ）のどれか。
+    理由は "japanese"（日本語が1文字でも含まれる）・
+    "empty"（空・添付だけ）のどれか。
+    リプライもハイフンを含むものも有効回答として数える。
     """
-    if is_reply:
-        return "reply"
     t = (text or "").strip()
-    if any(c in t for c in HYPHENS):
-        return "hyphen"
     if not t:
         return "empty"
-    if japanese_ratio(t) >= JAPANESE_RATIO_THRESHOLD:
+    if JAPANESE_RE.search(t):
         return "japanese"
     return None
 
 
 def reaction_for(reason: str | None) -> str | None:
-    """無効理由に対するリアクション。リプライとハイフンは付けない。"""
+    """無効理由に対するリアクション。日本語・空メッセージには ❌ を付ける。"""
     if reason in ("japanese", "empty"):
         return "❌"
     return None
@@ -165,12 +169,11 @@ def random_section_count(rng: random.Random | None = None) -> int:
     return (rng or random).randint(SECTION_MIN_COUNT, SECTION_MAX_COUNT)
 
 
-def format_accept_reply(section_no: int, remaining: int) -> str:
-    """有効回答への返信。残り回数は残り2回・1回のときだけ表示する。"""
-    line = f"✅セクション{section_no}"
-    if remaining in (1, 2):
-        line += f" （残り{remaining}回）"
-    return line + "\n-# 採点はセクション終了後送られます"
+def format_accept_reply(section_no: int, sections_total: int) -> str:
+    """有効回答への返信。セクション番号と総セクション数を表示する。"""
+    return (f"✅回答を受け付けました。\n"
+            f"セクション{section_no} / {sections_total}\n"
+            "-# 採点はセクション終了後送られます")
 
 
 def build_score_task_content(theme: str, content: str, author_name: str,
@@ -186,6 +189,11 @@ def build_score_task_content(theme: str, content: str, author_name: str,
     if own_messages:
         lines.append("この人のこれまでの発言：")
         lines += [f"- {c}" for c in own_messages]
+    lines.append(
+        "立場の表示名：テーマに適した立場名を stance_label として返してください。"
+        "賛成／反対ではないテーマ（例：二択のテーマ）では、選択肢の名前など"
+        "テーマに合った立場名を使います。stance は pro / con / neutral / "
+        "unknown のどれかにし、絵文字は stance で決まります。")
     lines.append("採点ポイント：")
     lines += [f"- {name}" for name in SCORING_POINT_NAMES]
     return "\n".join(lines)
@@ -214,11 +222,15 @@ def build_score_prompt(theme: str, content: str, author_name: str,
                                     prev_messages, own_messages)
     return (body + "\n上の発言を採点し、JSONのみで返してください。"
             "返答の形：{\"stance\": \"pro\"/\"con\"/\"neutral\"/\"unknown\", "
+            "\"stance_label\": \"テーマに適した立場名（なければ空文字）\", "
             "\"delta\": 合計, "
             "\"applied\": [{\"name\": \"ポイント名\", \"points\": 点数}, ...], "
             "\"comment\": \"日本語で一言\", "
             "\"correction\": \"添削案（間違いがなければ空文字）。"
             "間違っている部分は ~~...~~ の打ち消し線で示し、そのあとに正しい形を書く\"}。"
+            "stance_label はテーマに適した立場名。賛成／反対ではないテーマ"
+            "（例：二択のテーマ）では選択肢の名前などテーマに合った名前を入れ、"
+            "賛成／反対のテーマでは空文字でもよい。"
             "各ポイントの点数は、どれくらい当てはまるかで幅を持って決める。"
             "delta は付けたポイントの合計。")
 
@@ -249,10 +261,10 @@ def _normalize_applied(applied) -> list[dict]:
 def parse_score_reply(data) -> dict | None:
     """採点結果（JSON文字列か dict）を正規化する。不正なら None。
 
-    返す形：{"stance", "delta", "applied", "comment", "correction"}。
-    applied は [{"name", "points"}] の一覧。stance が不正なら "unknown"、
-    comment・correction が文字列でなければ "" にする。
-    delta が整数でなければ不正。
+    返す形：{"stance", "stance_label", "delta", "applied", "comment",
+    "correction"}。applied は [{"name", "points"}] の一覧。
+    stance が不正なら "unknown"、stance_label・comment・correction が
+    文字列でなければ "" にする。delta が整数でなければ不正。
     """
     if isinstance(data, str):
         try:
@@ -268,13 +280,17 @@ def parse_score_reply(data) -> dict | None:
     if stance not in STANCE_VALUES:
         stance = "unknown"
     applied = _normalize_applied(data.get("applied"))
+    stance_label = data.get("stance_label")
+    if not isinstance(stance_label, str):
+        stance_label = ""
     comment = data.get("comment")
     if not isinstance(comment, str):
         comment = ""
     correction = data.get("correction")
     if not isinstance(correction, str):
         correction = ""
-    return {"stance": stance, "delta": delta,
+    return {"stance": stance, "stance_label": stance_label.strip(),
+            "delta": delta,
             "applied": applied, "comment": comment.strip(),
             "correction": correction.strip()}
 
@@ -292,11 +308,18 @@ def format_score_entry(entry: dict) -> str:
 
     一言: コメント
     ## 採点結果: +3好感度
+
+    score に stance_label があるときは、立場の表示をそれに置き換える
+    （絵文字は stance のものを使う）。
     """
     score = entry.get("score") or {}
     stance = score.get("stance", "unknown")
     emoji = STANCE_EMOJI.get(stance, "❓")
-    label = STANCE_LABEL.get(stance, "不明")
+    raw_label = score.get("stance_label")
+    if isinstance(raw_label, str) and raw_label.strip():
+        label = raw_label.strip()
+    else:
+        label = STANCE_LABEL.get(stance, "不明")
     delta = score.get("delta", 0)
     applied = score.get("applied") or []
     lines = [f"**{emoji} <@{entry['user_id']}> : {label}**"]
@@ -360,8 +383,10 @@ def format_totals(totals: dict) -> str:
     items = sorted(((int(uid), int(delta)) for uid, delta in totals.items()),
                    key=lambda item: (-item[1], item[0]))
     if not items:
-        return "🏁 ディベート終了！合計好感度増減はありませんでした。"
-    lines = ["🏁 ディベート終了！合計好感度増減"]
+        return ("# ディベート終了！\n"
+                "### 合計好感度増減\n"
+                "合計好感度増減はありませんでした。")
+    lines = ["# ディベート終了！", "### 合計好感度増減"]
     lines += [f"<@{uid}> {delta:+d}" for uid, delta in items]
     return "\n".join(lines)
 
@@ -525,12 +550,55 @@ class Debate(commands.Cog):
         self._bot_answer_task: asyncio.Task | None = None
         self._score_tasks: list[asyncio.Task] = []
         self._section_task: asyncio.Task | None = None
+        self._resume_task: asyncio.Task | None = None
 
     async def cog_load(self):
         self._session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS))
+        # 再起動で消えた採点待ちを復活させる。awaiting_scores は
+        # debate_state.json に残るが、_watch_score と
+        # _wait_and_post_section はメモリだけのタスクなので、起動時に
+        # 作り直さないと「採点結果を待っています」のまま止まり続ける。
+        battle = self.store.current()
+        if battle is not None and battle.get("awaiting_scores"):
+            self._resume_task = asyncio.create_task(
+                self._resume_awaiting_scores())
+
+    async def _resume_awaiting_scores(self):
+        """起動時に採点待ちのタスクを復活させる。
+
+        1. 未採点の各発言について _watch_score を作り直し、リレーキューに
+           done で残っている知人Museの採点結果を拾う。
+        2. _wait_and_post_section を作り直し、揃わなければGroqで補って
+           セクション結果を投稿する（締切は復活時から11分で再カウント）。
+        """
+        try:
+            await self.bot.wait_until_ready()
+        except Exception:
+            return
+        battle = self.store.current()
+        if battle is None or not battle.get("awaiting_scores"):
+            return
+        channel = self._battle_channel()
+        if channel is None:
+            return
+        for entry in list(battle.get("entries", [])):
+            if entry.get("score") is not None:
+                continue
+            try:
+                anchor = await channel.fetch_message(int(entry["message_id"]))
+            except Exception:
+                continue
+            task = asyncio.create_task(
+                self._watch_score(channel, anchor, entry))
+            self._score_tasks.append(task)
+        if self._section_task is None or self._section_task.done():
+            self._section_task = asyncio.create_task(
+                self._wait_and_post_section(channel, battle["run_id"]))
 
     async def cog_unload(self):
+        if self._resume_task is not None:
+            self._resume_task.cancel()
         if self._section_task is not None:
             self._section_task.cancel()
         if self._session:
@@ -836,7 +904,8 @@ class Debate(commands.Cog):
             self.store.next_section(rng=self._rng)
             try:
                 await channel.send(
-                    f"▶ セクション{battle['section_no']}開始（テーマ：{theme}）")
+                    f"# セクション{battle['section_no']}開始\n"
+                    f"（テーマ：{theme}）")
             except discord.HTTPException:
                 pass
             return
@@ -859,11 +928,12 @@ class Debate(commands.Cog):
                                          started_by, rng=self._rng)
         try:
             await channel.send(
-                f"🎤 ディベート開始！テーマ：{theme}\n"
-                "英語で自由に発言してください（日本語が多い発言は無効です）。\n"
-                f"セクションは全{battle['sections_total']}回、"
-                "1セクション5〜8回の有効回答です。"
-                "採点はセクション終了後にまとめて送ります。")
+                "# DEBATE STARTS\n"
+                "テーマ:\n"
+                f"**{theme}**\n"
+                "\n"
+                f"{battle['sections_total']}セクション行います。\n"
+                "1セクション、5～8発言")
         except discord.HTTPException:
             LOGGER.exception("ディベートの開始メッセージの投稿に失敗")
         await self._request_bot_answer(channel)
@@ -1006,8 +1076,7 @@ class Debate(commands.Cog):
         if message.content.startswith("!"):
             return  # Botコマンドはディベートの回答ではない
         text = (message.content or "").strip()
-        is_reply = getattr(message, "reference", None) is not None
-        reason = validate_answer(text, is_reply=is_reply)
+        reason = validate_answer(text)
         reaction = reaction_for(reason)
         if reason is not None:
             if reaction is not None:
@@ -1028,7 +1097,8 @@ class Debate(commands.Cog):
             await self._react(message, "✅")
             try:
                 await message.reply(
-                    format_accept_reply(battle["section_no"], target - count),
+                    format_accept_reply(battle["section_no"],
+                                        battle["sections_total"]),
                     mention_author=False,
                     allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
@@ -1036,6 +1106,14 @@ class Debate(commands.Cog):
             if count >= target:
                 task = self._section_task
                 if task is None or task.done():
+                    # セクション終了のお知らせ。_wait_and_post_section の
+                    # 再開時には送らない（ここでだけ送る）。
+                    try:
+                        await message.channel.send(
+                            f"# セクション{battle['section_no']}終了\n"
+                            "採点しています。")
+                    except discord.HTTPException:
+                        pass
                     self._section_task = asyncio.create_task(
                         self._wait_and_post_section(message.channel,
                                                     battle["run_id"]))
@@ -1167,11 +1245,10 @@ class Debate(commands.Cog):
                 "Botに回答させられるのは開始者か管理者だけです。",
                 ephemeral=True)
             return
-        reason = validate_answer((text or "").strip(), is_reply=False)
+        reason = validate_answer((text or "").strip())
         if reason is not None:
             reason_messages = {
-                "hyphen": "ハイフンを含むものは回答として数えません。",
-                "japanese": "日本語が多いものは回答として数えません。",
+                "japanese": "日本語が含まれているものは回答として数えません。",
                 "empty": "空のメッセージは回答になりません。",
             }
             await interaction.response.send_message(
