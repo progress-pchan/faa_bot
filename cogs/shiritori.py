@@ -27,9 +27,15 @@
   Botの用語に好感度の減点はない（Botに好感度はない）。
 - 初回回答時にDMでボタン付きアンケート（文系／理系）を送る。
 - 重複チェックはJSONに保存し、バックアップにも保存する。
-- 毎日の好感度判定（21時・知人のMuse）はこのPRの対象外。
-  daily_summary() がその日の送信記録（減点対象の用語を含む）を返す
-  フックだけ用意する。
+- 毎日の好感度判定（21時・知人のMuse）はBotが自動で送る。
+  毎日21:00 JSTにその日の daily_summary() をリレーで送る
+  （kind: shiritori_daily_affinity）。送信記録が空の日は送らない。
+  送信済みの日は store に記録し、再起動・再読込でも二重送信しない。
+  21:00にBotが落ちていて後から起動した場合は、当日中であれば
+  遅れて送る。管理者は /shiritori daily-affinity でも送れる。
+  知人Museは POST /relay/affinity-adjust で1人ずつ増減し、
+  終わったら POST /relay/result でタスクを閉じる。
+  増減する人がいなければ POST /relay/silent で閉じる。
 """
 from __future__ import annotations
 
@@ -38,12 +44,13 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import aiohttp
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 
 LOGGER = logging.getLogger(__name__)
@@ -69,6 +76,18 @@ DECIDE_MIN_INTERVAL_MINUTES = 30
 # 返信はJSONのみ。判定が来ないときは何もしない（タイムアウトなし）。
 JUDGE_KIND = "shiritori_judge"
 JUDGE_POLL_SECONDS = 20
+
+# 毎日の好感度判定は21:00 JSTにその日の送信記録を連携先Claudeへ送る。
+# 知人Museは POST /relay/affinity-adjust で1人ずつ増減し、終わったら
+# POST /relay/result でタスクを閉じる（増減する人がいなければ
+# POST /relay/silent）。BotはDiscordへの返信を待たない。待ち受けは
+# 完了・タイムアウトの監視だけで、タイムアウトしたら
+# mark_fallback_done で遅れてきた増減を止める。
+DAILY_KIND = "shiritori_daily_affinity"
+DAILY_TIME = time(21, 0, tzinfo=JST)
+DAILY_ANCHOR_TEXT = "📊 しりとり 21時の好感度判定（知人Muse用）"
+DAILY_WATCH_POLL_SECONDS = 20
+DAILY_WATCH_TIMEOUT_SECONDS = 3600
 
 # Botの自発投稿は連携先Claudeが決める。Botは「出すかどうか」をリレーで
 # 聞くだけで、用語は連携先Claudeが返す（Groqは使わない）。
@@ -369,6 +388,62 @@ def parse_judge_reply(text: str) -> dict:
     return {}
 
 
+def build_daily_affinity_task_content(day: str, summary: dict) -> str:
+    """連携先Claudeへの1日の好感度判定の依頼文。
+
+    summary は ShiritoriStore.daily_summary(day) の返り値
+    {user_id: {"field", "subjects", "terms", "penalties"}}。
+    判定ルールとタスクの閉じ方（/relay/result か /relay/silent）を
+    本文自体に書く。返信はDiscordに投稿されない。
+    """
+    lines = [
+        "分野限定しりとりの1日の好感度判定をしてください。",
+        f"対象日: {day}",
+        "",
+        "【判定ルール】",
+        "- 下の一覧にいるユーザーだけが対象です。その日に用語を送っていないユーザーには何もしません。",
+        "- 文系の人が理系科目の用語を送っていたらボーナス、理系の人が文系科目の用語を送っていたらボーナスにしてください。",
+        "- 分野が合わなくても、送信自体で少しは増やしてください。",
+        "- 判定でダメだった用語（penalties）があったユーザーは、その分を減点してください。減点の幅はあなたが決めてください。",
+        "- ユーザーの文系／理系は下の field を使ってください（Botが初回回答時にDMで聞いたボタンアンケートの結果です）。field が空のユーザーは分野ボーナスの判定ができないので、送信自体での増加だけにしてください。",
+        "",
+        "【反映方法】",
+        "- POST /relay/affinity-adjust で1人ずつ増減してください。",
+        "- URL: https://faa.wispbyte.app/relay/affinity-adjust、ヘッダー: X-Relay-Key。",
+        "- 本文: {\"user_id\": <ユーザーID>, \"amount\": <増減量>, "
+        "\"reason\": \"しりとり " + day + "分\"}。",
+        "- 1回の呼び出しは±200までです。1人の合計が±200を超える場合は、複数回に分けて送ってください。",
+        "- 対象はサーバーメンバーのみです。サーバーメンバーでないユーザーには送らないでください。",
+        "",
+        "【終わり方】",
+        "- 全員分の affinity-adjust が終わったら、POST /relay/result でこのタスクを閉じてください。",
+        "- URL: https://faa.wispbyte.app/relay/result、ヘッダー: X-Relay-Key。",
+        "- 本文: {\"event_id\": <タスクのevent_id>, "
+        "\"result\": {\"adjusted\": [<ユーザーIDの文字列>, ...]}}。",
+        "- 調整する人が誰もいない場合は、POST /relay/silent に "
+        "{\"event_id\": <タスクのevent_id>} を送って閉じてください。",
+        "- /relay/reply は使わないでください（チャンネルに投稿されてしまいます）。",
+        "- このタスクは1回だけ処理してください。受け取ったら15分以内に終えてください（それ以上かかると再取得され、二重に増減される恐れがあります）。",
+        "",
+        "【その日の送信記録】",
+    ]
+    for user_id, entry in summary.items():
+        subjects = ", ".join(entry.get("subjects") or []) or "なし"
+        terms = ", ".join(entry.get("terms") or []) or "なし"
+        penalties = entry.get("penalties") or []
+        if penalties:
+            penalty_text = ", ".join(
+                f"{p.get('term', '')}（理由: {p.get('reason', '')}）"
+                for p in penalties)
+        else:
+            penalty_text = "なし"
+        lines.append(f"ユーザー <@{user_id}>（field: {entry.get('field') or '不明'}）")
+        lines.append(f"  科目: {subjects}")
+        lines.append(f"  用語: {terms}")
+        lines.append(f"  ダメだった用語: {penalty_text}")
+    return "\n".join(lines)
+
+
 def build_bot_decide_task_content(start_kana: str,
                                   used_terms: list[str]) -> str:
     """連携先Claudeへの「Botが今、用語を出すかどうか」の依頼文。
@@ -550,7 +625,20 @@ class ShiritoriStore:
             except (OSError, ValueError):
                 continue
         return {"words": {}, "last_term": None, "last_by_bot": False,
-                "last_activity": None, "users": {}, "daily": {}}
+                "last_activity": None, "users": {}, "daily": {},
+                "daily_affinity_sent": {}}
+
+    def is_daily_affinity_sent(self, day: str) -> bool:
+        """その日の好感度判定を送信済みかどうか（送信済み日付の記録）。"""
+        return day in (self.data.get("daily_affinity_sent") or {})
+
+    def mark_daily_affinity_sent(self, day: str, anchor_id: int,
+                                 via: str) -> None:
+        """その日の好感度判定を送信済みとして記録する（永続化する）。"""
+        sent = self.data.setdefault("daily_affinity_sent", {})
+        sent[day] = {"sent_at": datetime.now(JST).isoformat(),
+                     "anchor_id": str(anchor_id), "via": via}
+        self.save()
 
     def save(self):
         """本体JSONに保存し、同じ内容をバックアップにも保存する。"""
@@ -763,6 +851,9 @@ class FieldSurveyView(discord.ui.View):
 class Shiritori(commands.Cog):
     """分野限定しりとり。"""
 
+    shiritori = app_commands.Group(name="shiritori", description="分野限定しりとり",
+                                    guild_only=True)
+
     def __init__(self, bot: commands.Bot, store: ShiritoriStore | None = None):
         self.bot = bot
         config = getattr(bot, "config", {}) or {}
@@ -777,6 +868,8 @@ class Shiritori(commands.Cog):
         self._bot_turn_task: asyncio.Task | None = None
         self._last_decide_request: datetime | None = None
         self._judge_tasks: list[asyncio.Task] = []
+        self._daily_watch_tasks: list[asyncio.Task] = []
+        self._daily_catch_up_task: asyncio.Task | None = None
         # 同時回答の競合を防ぐロック。チェック→記録→目印までを
         # 1つの回答ずつ直列化する（読みの解決はロックの外）。
         self._answer_lock = asyncio.Lock()
@@ -785,9 +878,19 @@ class Shiritori(commands.Cog):
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS))
         self._idle_loop.start()
+        self._daily_affinity_loop.start()
+        self._daily_catch_up_task = asyncio.create_task(
+            self._catch_up_daily_affinity())
 
     async def cog_unload(self):
         self._idle_loop.cancel()
+        self._daily_affinity_loop.cancel()
+        if self._daily_catch_up_task is not None:
+            self._daily_catch_up_task.cancel()
+            self._daily_catch_up_task = None
+        for task in self._daily_watch_tasks:
+            task.cancel()
+        self._daily_watch_tasks = []
         if self.session:
             await self.session.close()
 
@@ -1154,6 +1257,136 @@ class Shiritori(commands.Cog):
     @_idle_loop.before_loop
     async def _before_idle_loop(self):
         await self.bot.wait_until_ready()
+
+    # ---------- 毎日の好感度判定（21時・知人のMuse） ----------
+
+    async def _send_daily_affinity(self, day: date, *, via: str) -> str:
+        """その日の好感度判定を連携先Claudeへ送る（自動送信と管理者コマンドの共通処理）。
+
+        戻り値: "sent" | "empty" | "already_sent" | "no_channel" |
+        "no_relay" | "failed"。送信記録が空の日は送らない。送信済みの日は
+        送らない。送信に成功したら送信済み日付を永続化する。
+        """
+        day_str = day.isoformat()
+        if self.store.is_daily_affinity_sent(day_str):
+            return "already_sent"
+        summary = self.store.daily_summary(day_str)
+        if not summary:
+            return "empty"
+        channel = self.bot.get_channel(CHANNEL_ID)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(CHANNEL_ID)
+            except Exception:
+                return "no_channel"
+            if channel is None:
+                return "no_channel"
+        relay = self._relay_cog()
+        if relay is None or not relay.enabled:
+            return "no_relay"
+        try:
+            anchor = await channel.send(DAILY_ANCHOR_TEXT)
+        except discord.HTTPException:
+            return "failed"
+        content = build_daily_affinity_task_content(day_str, summary)
+        try:
+            ok = await relay.enqueue_task(anchor, DAILY_KIND, content,
+                                          author="しりとり")
+        except Exception:
+            LOGGER.exception("しりとりの好感度判定の依頼に失敗")
+            ok = False
+        if not ok:
+            await self._delete_quietly(anchor)
+            return "failed"
+        self.store.mark_daily_affinity_sent(day_str, anchor.id, via)
+        self._daily_watch_tasks.append(asyncio.create_task(
+            self._watch_daily_affinity(channel, anchor)))
+        return "sent"
+
+    async def _watch_daily_affinity(self, channel, anchor):
+        """好感度判定タスクの完了・タイムアウトだけを監視する。
+
+        増減は POST /relay/affinity-adjust 経由のため、BotはDiscordへの
+        返信を待たない。知人Museが /relay/result か /relay/silent で
+        タスクを閉じたらアンカーを消す。タイムアウトしたら
+        mark_fallback_done で遅れてきた増減を止め、アンカーを消す。
+        """
+        relay = self._relay_cog()
+        try:
+            waited = 0
+            while waited < DAILY_WATCH_TIMEOUT_SECONDS:
+                await asyncio.sleep(DAILY_WATCH_POLL_SECONDS)
+                waited += DAILY_WATCH_POLL_SECONDS
+                item = await relay.queue.get(str(anchor.id)) if relay else None
+                if item is not None and item.get("state") in ("done", "fallback_done"):
+                    await self._delete_quietly(anchor)
+                    return
+            if relay is not None:
+                await relay.mark_fallback_done(anchor.id)
+            await self._delete_quietly(anchor)
+        except asyncio.CancelledError:
+            await self._delete_quietly(anchor)
+            raise
+        except Exception:
+            LOGGER.exception("しりとりの好感度判定の待ち受けに失敗")
+            await self._delete_quietly(anchor)
+
+    async def _catch_up_daily_affinity(self):
+        """21:00にBotが落ちていて後から起動した場合の遅れ送信。
+
+        起動時に当日21:00を過ぎていて、その日の分が未送信なら当日中に
+        遅れて送る。前の日以前の分は送らない（翌日に回さない）。
+        """
+        try:
+            await self.bot.wait_until_ready()
+            now = datetime.now(JST)
+            if now.hour >= 21:
+                await self._send_daily_affinity(now.date(), via="catch-up")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("しりとりの好感度判定の遅れ送信に失敗")
+
+    @tasks.loop(time=DAILY_TIME)
+    async def _daily_affinity_loop(self):
+        await self._send_daily_affinity(datetime.now(JST).date(), via="auto")
+
+    @_daily_affinity_loop.before_loop
+    async def _before_daily_affinity_loop(self):
+        await self.bot.wait_until_ready()
+
+    @shiritori.command(name="daily-affinity",
+                       description="今日分のしりとり好感度判定を知人Museへ送る（管理者だけ）")
+    @app_commands.describe(day="対象日（YYYY-MM-DD、省略時は今日）")
+    async def shiritori_daily_affinity(self, interaction: discord.Interaction,
+                                       day: str | None = None):
+        is_admin = bool(getattr(
+            getattr(interaction.user, "guild_permissions", None),
+            "administrator", False))
+        if not is_admin:
+            await interaction.response.send_message(
+                "管理者だけが使えます。", ephemeral=True)
+            return
+        if day is None:
+            target = datetime.now(JST).date()
+        else:
+            try:
+                target = date.fromisoformat(day.strip())
+            except ValueError:
+                await interaction.response.send_message(
+                    "日付は YYYY-MM-DD で指定してください。", ephemeral=True)
+                return
+        status = await self._send_daily_affinity(target, via="command")
+        messages = {
+            "sent": f"{target.isoformat()}分の好感度判定を送りました。",
+            "empty": f"{target.isoformat()}分の送信記録がないため送りませんでした。",
+            "already_sent": f"{target.isoformat()}分はすでに送信済みです。",
+            "no_channel": "しりとりチャンネルが見つかりません。",
+            "no_relay": "リレーが無効なため送れませんでした。",
+            "failed": "送信に失敗しました。",
+        }
+        await interaction.response.send_message(
+            messages.get(status, "送信に失敗しました。"), ephemeral=True)
 
     # ---------- 回答の受付 ----------
 
