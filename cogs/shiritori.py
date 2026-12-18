@@ -510,6 +510,14 @@ def is_bot_output(text: str) -> bool:
         return True
     if t.startswith(("❌", "⚠️", "❓", "🤔", "🤖")):
         return True
+    # PR #89 の合格メンション（<@id> ✅判定に合格しました…）と
+    # 21時の好感度判定アンカーは Bot自身の通常投稿として送られるため、
+    # ここで弾かないと on_message が _handle_self_term で用語回答として
+    # 判定してしまう（追加メッセージ自体が回答判定になる）。
+    if "判定に合格しました" in t:
+        return True
+    if t.startswith(DAILY_ANCHOR_TEXT):
+        return True
     return False
 
 
