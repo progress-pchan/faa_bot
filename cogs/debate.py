@@ -17,7 +17,7 @@
   直前の発言（最大3件）・その人のそのセクションでのこれまでの
   発言（最大3件）・採点ポイント一覧を入れる。
 - 採点結果は20秒ごとに確認し、10分以内に返ってこなければ
-  Groq が代わりに採点する。
+  採点なしでセクション結果を出す（Groq の代行採点はしない）。
 - セクション終了から採点投稿までの間は回答を受け付けない
   （届いたものには ❌ を付ける）。
 - セクション終了時、ためた採点を一気に投稿し、delta をそのまま
@@ -82,7 +82,6 @@ JAPANESE_RATIO_THRESHOLD = 0.3
 CONTEXT_MESSAGES = 3
 OWN_MESSAGES = 3
 MAX_MESSAGE_CHARS = 2000
-GROQ_SCORE_CONCURRENCY = 2
 
 MAX_SECTIONS = 10
 MAX_THEME_CHARS = 200
@@ -217,7 +216,7 @@ def build_bot_answer_task_content(theme: str) -> str:
 def build_score_prompt(theme: str, content: str, author_name: str,
                        prev_messages: list[tuple[str, str]],
                        own_messages: list[str]) -> str:
-    """Groqフォールバック用の採点プロンプト（JSONのみで返す）。"""
+    """Groq採点用のプロンプト（JSONのみで返す。リレー無効・依頼失敗時のみ使う）。"""
     body = build_score_task_content(theme, content, author_name,
                                     prev_messages, own_messages)
     return (body + "\n上の発言を採点し、JSONのみで返してください。"
@@ -569,7 +568,7 @@ class Debate(commands.Cog):
 
         1. 未採点の各発言について _watch_score を作り直し、リレーキューに
            done で残っている知人Museの採点結果を拾う。
-        2. _wait_and_post_section を作り直し、揃わなければGroqで補って
+        2. _wait_and_post_section を作り直し、揃わなければ採点なしで
            セクション結果を投稿する（締切は復活時から11分で再カウント）。
         """
         try:
@@ -769,14 +768,13 @@ class Debate(commands.Cog):
         結果は /relay/result で項目に保存された result を直接読む
         （チャンネルに投稿されない）。result が無く result_message_id が
         ある場合は、従来通り投稿を読み取って削除する（移行期互換）。
-        10分以内に返ってこない・無言・不正な返信のときは、Groqが
-        代わりに採点する。
+        10分以内に返ってこない・無言・不正な返信のときは、採点なし
+        のままにする（Groq の代行採点はしない）。セクション結果の
+        投稿は _wait_and_post_section が締切で行う。
         """
         relay = self._relay_cog()
         if relay is None:
             return
-        theme = (self.store.current() or {}).get("theme", "")
-        prev, own = self._score_context(entry)
         try:
             waited = 0
             while waited < SCORE_TIMEOUT_SECONDS:
@@ -786,7 +784,7 @@ class Debate(commands.Cog):
                 if item is None:
                     continue
                 if item.get("silent"):
-                    break  # 無言＝採点なし。Groqへ回す
+                    return  # 無言＝採点なし。
                 if item.get("state") != "done":
                     continue
                 result = item.get("result")
@@ -795,11 +793,11 @@ class Debate(commands.Cog):
                 else:
                     result_id = item.get("result_message_id")
                     if not result_id:
-                        break
+                        return
                     try:
                         raw = await channel.fetch_message(int(result_id))
                     except (ValueError, discord.HTTPException):
-                        break
+                        return
                     scored = parse_score_reply(raw.content)
                     try:
                         await raw.delete()
@@ -808,8 +806,7 @@ class Debate(commands.Cog):
                 if scored:
                     self.store.set_score(entry["message_id"], scored)
                     return
-                break  # 不正な返信はGroqへ回す
-            await self._groq_score_and_store(theme, entry, prev, own)
+                return  # 不正な返信は採点なし。
         except Exception:
             LOGGER.exception("ディベートの採点の待ち受けに失敗")
 
@@ -818,7 +815,8 @@ class Debate(commands.Cog):
     async def _wait_and_post_section(self, channel, run_id: str):
         """全発言の採点が揃うのを待って、セクション結果を投稿する。
 
-        採点が揃わないものは、待ち時間の上限を過ぎたらGroqで採点する。
+        採点が揃わないものは、待ち時間の上限を過ぎたら採点なしで
+        セクション結果を投稿する（Groq の代行採点はしない）。
         """
         deadline = time.monotonic() + SCORE_TIMEOUT_SECONDS + SECTION_WAIT_BUFFER_SECONDS
         try:
@@ -836,18 +834,7 @@ class Debate(commands.Cog):
                 return
             if not battle.get("awaiting_scores"):
                 return
-            # まだ採点がない発言はGroqで採点する（並行は2まで）。
-            missing = [e for e in battle["entries"] if e.get("score") is None]
-            if missing:
-                semaphore = asyncio.Semaphore(GROQ_SCORE_CONCURRENCY)
-                theme = battle["theme"]
-
-                async def _score_one(entry: dict):
-                    async with semaphore:
-                        prev, own = self._score_context(entry)
-                        await self._groq_score_and_store(theme, entry, prev, own)
-
-                await asyncio.gather(*(_score_one(e) for e in missing))
+            # まだ採点がない発言は採点なしのまま投稿する。
             await self._post_section_results(channel, run_id)
         finally:
             if self._section_task is asyncio.current_task():
