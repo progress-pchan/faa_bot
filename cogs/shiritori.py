@@ -110,17 +110,16 @@ KATAKANA_RE = re.compile(r"^[\u30a0-\u30ffー]+$")
 
 
 # ダウト／チャレンジの返信は用語回答ではないので判定対象から外す。
-# 形は厳密に合わせる：「ダウト」だけ（前後の空白・句読点程度は可）、
-# 「チャレンジ」だけ、または「チャレンジ：理由」（コロンは全角・半角）。
-# 「ダウトだと思う」「チャレンジしたい」のような文は対象外にしない。
+# 「ダウト」は「ダウト」だけ（前後の空白・句読点程度は可）の厳密な形。
+# 「チャレンジ」は文面に含まれていればチャレンジ判定にする
+# （「チャレンジしたい」「チャレンジだと思う」のような文も含む）。
 DOUBT_RE = re.compile(r"^ダウト[\s。．.!！?？]*$")
-CHALLENGE_RE = re.compile(r"^チャレンジ(?:[:：].*|[\s。．.!！?？]*)$", re.DOTALL)
 
 
 def is_doubt_or_challenge(text: str) -> bool:
     """ダウト／チャレンジの返信なら True（用語判定の対象外）。"""
     t = (text or "").strip()
-    return bool(DOUBT_RE.match(t) or CHALLENGE_RE.match(t))
+    return bool(DOUBT_RE.match(t) or "チャレンジ" in t)
 
 
 def is_reply_message(message) -> bool:
