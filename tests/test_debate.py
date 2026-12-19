@@ -911,5 +911,100 @@ class BotAnswerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.cog._bot_answer_pending)
 
 
+class ScoreTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    """10分のGroqフォールバックなし（採点なしでセクション結果を出す）。"""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = DebateStore(Path(self.tmp.name) / "s.json",
+                                 Path(self.tmp.name) / "s_backup.json")
+        self.channel = SimpleNamespace(
+            id=777, guild=SimpleNamespace(get_member=lambda uid: None),
+            send=AsyncMock(), fetch_message=AsyncMock(return_value=None))
+        self.relay = SimpleNamespace(
+            enabled=True,
+            queue=SimpleNamespace(get=AsyncMock(return_value=None)),
+            enqueue_task=AsyncMock(return_value=True),
+            mark_fallback_done=AsyncMock(return_value=None))
+        self.bot = SimpleNamespace(
+            config={"DEBATE_CHANNEL_ID": "777"},
+            get_cog=lambda name: self.relay if name == "RelayBridge" else None,
+            get_channel=lambda cid: self.channel)
+        self.cog = Debate(self.bot, store=self.store)
+        self.addAsyncCleanup(self._cancel_tasks)
+        self._patches = [
+            patch("cogs.debate.SCORE_POLL_SECONDS", 0.01),
+            patch("cogs.debate.SCORE_TIMEOUT_SECONDS", 0.03),
+            patch("cogs.debate.SECTION_WAIT_BUFFER_SECONDS", 0),
+            patch("cogs.debate.NEXT_SECTION_DELAY_SECONDS", 0),
+        ]
+        for p in self._patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    async def _cancel_tasks(self):
+        tasks = [t for t in list(self.cog._score_tasks) if not t.done()]
+        if self.cog._section_task is not None:
+            tasks.append(self.cog._section_task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _entry(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=1)
+        self.store.record_answer(
+            1001, 111, "I think uniforms are expensive.")
+        return self.store.current()["entries"][0]
+
+    async def test_timeout_leaves_score_empty_without_groq(self):
+        entry = self._entry()
+        anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None))
+        self.cog._groq_score_and_store = AsyncMock(return_value=None)
+        await self.cog._watch_score(self.channel, anchor, entry)
+        self.assertIsNone(entry.get("score"))
+        self.cog._groq_score_and_store.assert_not_awaited()
+
+    async def test_silent_leaves_score_empty_without_groq(self):
+        entry = self._entry()
+        anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None))
+        self.relay.queue.get = AsyncMock(return_value={
+            "state": "done", "silent": True})
+        self.cog._groq_score_and_store = AsyncMock(return_value=None)
+        await self.cog._watch_score(self.channel, anchor, entry)
+        self.assertIsNone(entry.get("score"))
+        self.cog._groq_score_and_store.assert_not_awaited()
+
+    async def test_wait_posts_section_without_score(self):
+        battle = self.store.start_battle("Theme?", 1, 777, 1, target=1)
+        self.store.record_answer(
+            1001, 111, "I think uniforms are expensive.")
+        self.assertTrue(self.store.current()["awaiting_scores"])
+        self.cog._groq_score_and_store = AsyncMock(return_value=None)
+        await self.cog._wait_and_post_section(
+            self.channel, battle["run_id"])
+        self.cog._groq_score_and_store.assert_not_awaited()
+        texts = [c.args[0] for c in self.channel.send.call_args_list]
+        self.assertIn("## セクション1の採点（テーマ：Theme?）", texts)
+        scored = [t for t in texts if "<@111>" in t]
+        self.assertEqual(len(scored), 1)
+        self.assertIn("採点なし", scored[0])
+        self.assertIn("## 採点結果: +0好感度", scored[0])
+        self.assertIsNone(self.store.current())
+
+    async def test_relay_disabled_still_uses_groq(self):
+        # 10分のフォールバックとは別で、リレー無効・依頼失敗時の
+        # 即時Groq採点は残す。
+        entry = self._entry()
+        anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None))
+        self.relay.enabled = False
+        self.cog._groq_score_and_store = AsyncMock(return_value=None)
+        await self.cog._request_score(self.channel, anchor, entry)
+        self.assertEqual(len(self.cog._score_tasks), 1)
+        await self.cog._score_tasks[0]
+        self.cog._groq_score_and_store.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()
