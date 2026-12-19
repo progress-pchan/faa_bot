@@ -833,7 +833,9 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
     async def test_challenge_reply_ignored(self):
         # チャレンジの返信は用語回答として判定しない
         for content in ("チャレンジ", "チャレンジ：意味が違う",
-                        "チャレンジ:理由です", "チャレンジ："):
+                        "チャレンジ:理由です", "チャレンジ：",
+                        "チャレンジしたい", "チャレンジだと思う",
+                        "これチャレンジしてみる"):
             msg = fake_message(content)
             await self.cog.on_message(msg)
             msg.reply.assert_not_awaited()
@@ -842,16 +844,17 @@ class OnMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cog.store.data.get("words", {}), {})
 
     def test_is_doubt_or_challenge_strict(self):
-        # 似た文は対象外にしない（従来どおり用語として判定される）
+        # ダウトは厳密な形だけが対象外。「チャレンジ」は含まれていれば対象外
         self.assertTrue(is_doubt_or_challenge("ダウト"))
         self.assertTrue(is_doubt_or_challenge("チャレンジ：理由"))
+        self.assertTrue(is_doubt_or_challenge("チャレンジしたい"))
+        self.assertTrue(is_doubt_or_challenge("チャレンジだと思う"))
         self.assertFalse(is_doubt_or_challenge("ダウトだと思う"))
-        self.assertFalse(is_doubt_or_challenge("チャレンジしたい"))
         self.assertFalse(is_doubt_or_challenge("算数"))
 
     async def test_similar_sentence_still_judged(self):
-        # 「チャレンジしたい」は用語回答として従来どおり判定される
-        msg = fake_message("チャレンジしたい")
+        # 「ダウトだと思う」は従来どおり用語回答として判定される
+        msg = fake_message("ダウトだと思う")
         await self.cog.on_message(msg)
         msg.add_reaction.assert_awaited()
 
