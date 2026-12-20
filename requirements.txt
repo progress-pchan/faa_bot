@@ -1,7 +1,10 @@
-discord.py>=2.5
+discord.py[voice]>=2.7.1
 typst==0.15.0
 tzdata
 pymupdf<2
 pillow
 pykakasi>=2.2
 e2k>=0.8
+davey>=0.1.0
+imageio-ffmpeg
+discord-ext-voice-recv @ git+https://github.com/imayhaveborkedit/discord-ext-voice-recv.git@e0cc062ee2fe10311ffacdd4a4d00de707d6b1a7
