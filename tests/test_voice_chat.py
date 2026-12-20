@@ -226,6 +226,16 @@ class VoiceServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.queue.get("job-1"))["state"], "failed")
         self.assertEqual(len(self.notices), 1)
 
+    async def test_fail_silent_reasons_do_not_notify(self):
+        # 無音・期限切れは正常な終了。失敗通知を出さず静かに閉じる
+        for reason in ("empty_transcript", "expired"):
+            await self._enqueue_and_claim(make_job(f"job-{reason}"))
+            status, _ = await self.service.fail(f"job-{reason}", reason)
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                (await self.queue.get(f"job-{reason}"))["state"], "failed")
+        self.assertEqual(self.notices, [])
+
     async def test_reply_validates_session_and_history(self):
         status, payload = await self.service.reply({
             "session_id": "session-1",

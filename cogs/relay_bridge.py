@@ -110,6 +110,8 @@ API（キーは X-Voice-Key / X-Tts-Key のどちらのヘッダーでも可。
                        BotがVCで再生する。再生完了で done。session不一致・
                        期限切れは再生せず破棄する
   POST /voice/fail     {job_id, reason?} failed にし、テキストへ一言通知する
+                       （reason=empty_transcript / expired は無音・期限切れの
+                       正常な終了なので通知せず静かに閉じる）
   POST /voice/reply    {session_id, speaker, history, text} → {reply_text}
                        speaker/history は {speaker_id, speaker_name, text}
                        形式で話者を区別し、履歴は直近10往復まで
@@ -248,6 +250,11 @@ VOICE_AUDIO_EXTENSIONS = {".ogg", ".opus", ".mp3", ".wav", ".m4a"}
 VOICE_MAX_TERMINAL_JOBS = 200  # 二重処理防止のため残す終了ジョブの上限
 VOICE_MAX_TEXT_CHARS = 1000    # /voice/reply の文字起こし上限
 VOICE_MAX_HISTORY = 20         # 履歴の上限（10往復分）
+# 無音（空の文字起こし）と期限切れは失敗ではなく正常な終了。
+# VMデーモンはジョブを閉じるために /voice/fail を使うが、テキストへ
+# 「音声の返答に失敗しました」と通知してはならない（仕様: 無音は
+# 返答なしで次の発話を待つだけ）。
+VOICE_SILENT_FAIL_REASONS = frozenset({"empty_transcript", "expired"})
 VOICE_REPLY_MAX_CHARS = 160    # 返答の上限（目安100文字、超過分は文の区切りで切る）
 VOICE_FLAG_RATE_LIMIT = 600    # /voice/flag の1分あたりIP別上限（0.5秒間隔ポーリング想定）
 VOICE_REPLY_SYSTEM_PROMPT = (
@@ -1305,7 +1312,8 @@ class VoiceService:
             return 404, {"error": "unknown job_id"}
         if await self.queue.fail(str(job_id), reason) is None:
             return 409, {"error": "not processing", "state": item.get("state")}
-        await self._notify_safely(item, "音声の返答に失敗しました。")
+        if str(reason or "").strip() not in VOICE_SILENT_FAIL_REASONS:
+            await self._notify_safely(item, "音声の返答に失敗しました。")
         return 200, {"ok": True}
 
     async def reply(self, body) -> tuple[int, dict]:
