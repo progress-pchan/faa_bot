@@ -1317,6 +1317,9 @@ class VoiceService:
         return {
             "pending": bool(session_id) and self.queue.has_pending(session_id),
             "session_active": session_id is not None,
+            # VMデーモンはこれを見てから返答音声をOgg Opusで送る
+            # （旧BotへOpusを送ると生PCMとして再生されノイズになるため）
+            "opus_upload": True,
         }
 
     async def enqueue_job(self, item: dict, audio: bytes) -> tuple[int, dict]:
