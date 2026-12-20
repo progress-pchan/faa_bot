@@ -419,6 +419,24 @@ Bot への DM でも同じように返答します（対象は深志学術ネッ
 
 - 承認ボタン（`approval:approve:<request_id>` / `approval:reject:<request_id>`）付きのメッセージでは、管理者本人だけが承認／拒否を押せます。決定はリレーキュー（`kind="approval_decision"`、content は `[[APPROVAL_DECISION]]` + JSON で、`request_id`・`decision`・`approver_id`・`message_id`・`channel_id` を含みます）へ入り、連携先 Muse が処理します。押下後は元のメッセージに「✅ 承認済み」／「❌ 拒否済み」が追記され、ボタンは無効になります。同じ `request_id` の決定は1回だけ受け付けます
 
+## VC通話（/voice）
+
+`/voice join` でBotがVCに入り、話しかけると音声で返答します。`/voice join channel:<VC>` で入るVCを指定でき、省略時は自分が入っているVCに入ります。`/voice leave` で退出します。どちらもサーバー内の誰でも実行できます。Botは同時に1つのVCにだけ入ります（別のVCにいる間は移動しません）。
+
+- 入室時にVCのテキストチャンネルへ録音開始を通知します。VCで話した音声は文字起こしと返答生成のために使われ、録音は保存されません。録音されたくない場合はVCから退出してください
+- 発話は無音0.8秒で区切られ、1発話は最大30秒です。同時に話した場合は最初に区切れた発話だけに返答します
+- 返答の再生中は録音を一時停止します。VCが空（Botだけ）になって30秒たつと自動で退出します
+- 返答は短め（100文字目安）です。「しっかり考えて」と言うと上位モデルで考えます
+
+### VC通話の仕組み（運用者向け）
+
+録音した発話（16kHzモノラルWAV）はBot本体の `/voice/*` キューに入り、VM側デーモンが文字起こしと音声合成をして返答音声を戻し、BotがVCで再生します。返答文の生成はGroqキーをVMへ渡さないため、Bot側の `POST /voice/reply` で行います。
+
+- 有効化には `.env`（Wispbyteのサーバー設定）の `VOICE_KEY`（VC通話用キー）が必要です。リレーの `RELAY_KEY`、読み上げの `TTS_KEY` とは別のキーで、VM側デーモンと共有します。サーバーはリレーと共用です（`RELAY_PORT`）
+- API: `POST /voice/enqueue`（録音音声を入れる・multipart）、`GET /voice/flag`（`{pending, session_active}` のみ・未認証）、`GET /voice/queue`（取得して処理中に変更、音声は `audio_base64`、最大5件）、`POST /voice/audio`（返答音声をVCで再生・multipart、再生完了で完了）、`POST /voice/fail`（失敗をテキストへ一言通知）、`POST /voice/reply`（`{session_id, speaker, history, text}` → `{reply_text}`）。`flag` 以外は `X-Voice-Key` ヘッダー必須です
+- ジョブの有効期限は60秒で、期限切れや別セッション（退出・再入室後）の返答は再生されません。`/voice leave` でそのセッションの未処理ジョブは破棄されます
+- VCセッション中、VM側デーモンは0.5〜1秒間隔で `/voice/flag` を確認します（待機時は5秒間隔）
+
 ## 読み上げ（/tts）
 
 `/tts text:<文章>` で、文章を音声ファイル（VOICEVOX）に変換して投稿します。`style` で声のスタイル番号を指定できます（任意・既定は 10=雨晴はう ノーマル）。使える声は、現在読み込まれているモデルによります（当初は雨晴はうとずんだもん）。
