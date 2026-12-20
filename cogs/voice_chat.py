@@ -12,6 +12,11 @@ Bot側の /voice/* キュー（cogs/relay_bridge.py）が担う。
   ものだけ処理し、処理中の次の発話は破棄する。
 - 録音は16kHzモノラルWAVにして /voice キューへ入れる（同一プロセスの
   RelayBridge へ直接渡す。HTTPの POST /voice/enqueue も同じ受け口）。
+- 返答音声はVM側で48kHzステレオ16bit PCM（WAV）に変換済みのものを
+  受け取り、ヘッダを除いて discord.py の AudioSource でそのまま流す。
+  FFmpeg / imageio-ffmpeg は使わない（Wispbyte 1GB diskで
+  imageio-ffmpeg のwheel約68MBが入り切らずインストール失敗したため、
+  2026-12-20）。
 - 返答音声の再生中は録音を一時停止する（自分の声を拾わないため）。
 - session_id は join ごとに発行し、expires_at（+60秒）を過ぎたジョブや
   別セッションのジョブは再生しない（判定は relay_bridge 側でも行う）。
@@ -40,11 +45,6 @@ try:
 except Exception:  # 未導入でもBot全体を止めない
     voice_recv = None  # type: ignore[assignment]
 
-try:
-    import imageio_ffmpeg
-except Exception:
-    imageio_ffmpeg = None  # type: ignore[assignment]
-
 LOGGER = logging.getLogger(__name__)
 JST = ZoneInfo("Asia/Tokyo")
 
@@ -61,15 +61,51 @@ WAV_SAMPLE_RATE = 16000        # SenseVoice入力に合わせる
 SILENCE_RMS = 30               # これ未満のRMSは無音フレームとして扱う
 
 
-def ffmpeg_executable() -> str:
-    """imageio-ffmpeg 同梱の FFmpeg パス。無ければ PATH の ffmpeg。"""
-    if imageio_ffmpeg is not None:
-        try:
-            return imageio_ffmpeg.get_ffmpeg_exe()
-        except Exception:
-            LOGGER.warning("imageio-ffmpeg から FFmpeg パスを取得できませんでした",
-                           exc_info=True)
-    return "ffmpeg"
+# discord.py の AudioSource が要求する形式: 48kHzステレオ16bit PCM、
+# 1フレーム = 20ms = 3840バイト。
+PLAYBACK_FRAME_BYTES = 48000 * 2 * 2 // 50
+
+
+def extract_pcm48_stereo(data: bytes) -> bytes:
+    """48kHzステレオ16bit PCM を取り出す。
+
+    WAV（VMデーモンの返答形式）ならヘッダを検証してPCM部を返し、
+    WAVでなければ生PCMとしてそのまま返す。形式が違うWAVは
+    ValueError（FFmpegなしでは変換できないため）。"""
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        with wave.open(io.BytesIO(data), "rb") as wav:
+            if (wav.getframerate() != PCM_SAMPLE_RATE
+                    or wav.getnchannels() != 2
+                    or wav.getsampwidth() != 2
+                    or wav.getcomptype() != "NONE"):
+                raise ValueError(
+                    "返答音声は48kHzステレオ16bit PCM WAVである必要があります"
+                    f"（実際: {wav.getframerate()}Hz {wav.getnchannels()}ch "
+                    f"{wav.getsampwidth() * 8}bit）")
+            return wav.readframes(wav.getnframes())
+    return data
+
+
+class PcmAudioSource(discord.AudioSource):
+    """48kHzステレオ16bit PCM を20msフレームで流す AudioSource。
+
+    FFmpegPCMAudio の代替。最後の端数フレームは無音で埋める。"""
+
+    def __init__(self, pcm: bytes):
+        self._pcm = pcm
+        self._pos = 0
+
+    def read(self) -> bytes:
+        chunk = self._pcm[self._pos:self._pos + PLAYBACK_FRAME_BYTES]
+        self._pos += len(chunk)
+        if not chunk:
+            return b""
+        if len(chunk) < PLAYBACK_FRAME_BYTES:
+            chunk += b"\x00" * (PLAYBACK_FRAME_BYTES - len(chunk))
+        return chunk
+
+    def is_opus(self) -> bool:
+        return False
 
 
 def pcm_rms(pcm: bytes) -> float:
@@ -280,8 +316,7 @@ class VoiceChat(commands.Cog):
         if isinstance(expires_at, (int, float)) and time.time() > float(expires_at):
             return False
         vc = self.voice_client
-        source = discord.FFmpegPCMAudio(
-            io.BytesIO(data), pipe=True, executable=ffmpeg_executable())
+        source = PcmAudioSource(extract_pcm48_stereo(data))
         done = asyncio.Event()
         loop = asyncio.get_running_loop()
         error: list[BaseException] = []

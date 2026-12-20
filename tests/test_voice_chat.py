@@ -9,8 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from cogs.relay_bridge import RelayBridge, VoiceQueue, VoiceService
 from cogs.voice_chat import (
+    PLAYBACK_FRAME_BYTES,
+    PcmAudioSource,
     UtteranceSegmenter,
     VoiceChat,
+    extract_pcm48_stereo,
     pcm48_stereo_to_wav16k,
 )
 
@@ -300,9 +303,7 @@ class PlaybackPauseTests(unittest.IsolatedAsyncioTestCase):
         vc.play.side_effect = play
         cog.voice_client = vc
         item = make_job()
-        with patch("cogs.voice_chat.discord.FFmpegPCMAudio",
-                   return_value=MagicMock()):
-            played = await cog.play_reply(item, "reply.wav", b"audio")
+        played = await cog.play_reply(item, "reply.wav", pcm_chunk(0.1))
         self.assertTrue(played)
         self.assertEqual(paused_during_play, [True])
         self.assertFalse(cog._recording_paused)
@@ -334,6 +335,45 @@ class PlaybackPauseTests(unittest.IsolatedAsyncioTestCase):
         cog._on_packet(None, SimpleNamespace(pcm=pcm_chunk(0.5)))
         cog._on_packet(user, SimpleNamespace(pcm=b""))
         self.assertFalse(cog.segmenter.active)
+
+
+class PcmPlaybackTests(unittest.TestCase):
+    """FFmpegなし再生: 48kHzステレオPCM WAVをそのまま流す。"""
+
+    def _wav(self, rate=48000, channels=2, pcm=None):
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setnchannels(channels)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(pcm if pcm is not None else pcm_chunk(0.1))
+        return buffer.getvalue()
+
+    def test_extract_pcm_from_wav(self):
+        pcm = pcm_chunk(0.1)
+        self.assertEqual(extract_pcm48_stereo(self._wav(pcm=pcm)), pcm)
+
+    def test_extract_raw_pcm_passthrough(self):
+        pcm = pcm_chunk(0.1)
+        self.assertEqual(extract_pcm48_stereo(pcm), pcm)
+
+    def test_extract_rejects_wrong_format_wav(self):
+        with self.assertRaises(ValueError):
+            extract_pcm48_stereo(self._wav(rate=24000, channels=1,
+                                           pcm=b"\x00\x00" * 2400))
+
+    def test_source_reads_20ms_frames_and_pads_tail(self):
+        source = PcmAudioSource(pcm_chunk(0.05))  # 9600バイト
+        frames = []
+        while True:
+            frame = source.read()
+            if not frame:
+                break
+            frames.append(frame)
+        self.assertEqual([len(f) for f in frames],
+                         [PLAYBACK_FRAME_BYTES] * 3)
+        self.assertFalse(source.is_opus())
+        self.assertEqual(source.read(), b"")
 
 
 if __name__ == "__main__":
