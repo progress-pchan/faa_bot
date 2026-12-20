@@ -432,8 +432,8 @@ Bot への DM でも同じように返答します（対象は深志学術ネッ
 
 録音した発話（16kHzモノラルWAV）はBot本体の `/voice/*` キューに入り、VM側デーモンが文字起こしと音声合成をして返答音声を戻し、BotがVCで再生します。返答文の生成はGroqキーをVMへ渡さないため、Bot側の `POST /voice/reply` で行います。
 
-- 有効化には `.env`（Wispbyteのサーバー設定）の `VOICE_KEY`（VC通話用キー）が必要です。リレーの `RELAY_KEY`、読み上げの `TTS_KEY` とは別のキーで、VM側デーモンと共有します。サーバーはリレーと共用です（`RELAY_PORT`）
-- API: `POST /voice/enqueue`（録音音声を入れる・multipart）、`GET /voice/flag`（`{pending, session_active}` のみ・未認証）、`GET /voice/queue`（取得して処理中に変更、音声は `audio_base64`、最大5件）、`POST /voice/audio`（返答音声をVCで再生・multipart、再生完了で完了）、`POST /voice/fail`（失敗をテキストへ一言通知）、`POST /voice/reply`（`{session_id, speaker, history, text}` → `{reply_text}`）。`flag` 以外は `X-Voice-Key` ヘッダー必須です
+- 認証キーは `.env`（Wispbyteのサーバー設定）の `VOICE_KEY` が設定されていればそれを、無ければ読み上げの `TTS_KEY` をそのまま流用します（2026-12-20決定）。どちらも未設定だとVC通話は無効です。サーバーはリレーと共用です（`RELAY_PORT`）
+- API: `POST /voice/enqueue`（録音音声を入れる・multipart）、`GET /voice/flag`（`{pending, session_active}` のみ・未認証）、`GET /voice/queue`（取得して処理中に変更、音声は `audio_base64`、最大5件）、`POST /voice/audio`（返答音声をVCで再生・multipart、再生完了で完了）、`POST /voice/fail`（失敗をテキストへ一言通知）、`POST /voice/reply`（`{session_id, speaker, history, text}` → `{reply_text}`）。`flag` 以外は `X-Voice-Key` か `X-Tts-Key` ヘッダー必須です（VM側デーモンは既存のTTS_KEYを `X-Tts-Key` で送ります）
 - ジョブの有効期限は60秒で、期限切れや別セッション（退出・再入室後）の返答は再生されません。`/voice leave` でそのセッションの未処理ジョブは破棄されます
 - VCセッション中、VM側デーモンは0.5〜1秒間隔で `/voice/flag` を確認します（待機時は5秒間隔）
 
