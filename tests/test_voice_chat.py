@@ -436,6 +436,11 @@ class VoiceReplyStructuredTests(unittest.IsolatedAsyncioTestCase):
         system = requests[0]["messages"][0]["content"]
         self.assertIn("muse_task", system)
         self.assertIn("即答できない", system)
+        # 即時返答は一言で終わらせず100〜150文字目安で充実させる
+        self.assertIn("100〜150文字", system)
+        self.assertIn("一言で終わらせず", system)
+        self.assertIn("今分かる範囲の見通し", system)
+        self.assertEqual(requests[0]["model"], "openai/gpt-oss-20b")
 
         result = await cog._generate_voice_reply(
             {**base, "text": "今日のニュース教えて",
@@ -455,6 +460,19 @@ class VoiceReplyStructuredTests(unittest.IsolatedAsyncioTestCase):
             {**base, "text": "こんにちは", "muse_result": None})
         self.assertEqual(result, {"reply_text": "JSONじゃない返答",
                                   "muse_task": None})
+
+        # VOICE_GROQ_MODEL でVC即時返答だけ120bへ差し替えられる
+        contents.append('{"reply_text": "充実した返答です。", "muse_task": null}')
+        bot120 = SimpleNamespace(
+            config={"VOICE_GROQ_MODEL": "openai/gpt-oss-120b"},
+            get_cog=lambda name: ai if name == "AIReply" else None)
+        cog120 = RelayBridge(bot120)
+        result = await cog120._generate_voice_reply(
+            {**base, "text": "こんにちは", "muse_result": None})
+        self.assertEqual(result["reply_text"], "充実した返答です。")
+        self.assertEqual(requests[-1]["model"], "openai/gpt-oss-120b")
+        # 120bでも即時返答は速さ優先で reasoning_effort=low のまま
+        self.assertEqual(requests[-1]["reasoning_effort"], "low")
 
 
 class VoiceSayTests(unittest.IsolatedAsyncioTestCase):
