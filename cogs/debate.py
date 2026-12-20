@@ -32,9 +32,11 @@
   各発言の待ち受けとセクション投稿タスクを作り直す。
 - `/debate say` で Bot 自身に回答させることもできる（開始者か管理者だけ）。
   Bot の回答もユーザーと同じように受け付けて採点するが、好感度は変えない。
-- 対戦中は知人Museへの Bot 回答の依頼（kind: debate_bot_answer）を
-  常に1件だけ待機させる。ユーザーが知人Museに「回答して」と言った
-  ときだけ返信が来て、Bot の投稿として出し直して採点する。
+- Bot 回答の依頼（kind: debate_bot_answer）は既定で無効。
+  .env の DEBATE_BOT_ANSWER_ENABLED=1 を設定したときだけ、対戦中に
+  知人Museへの依頼を常に1件だけ待機させる。ユーザーが知人Museに
+  「回答して」と言ったときだけ返信が来て、Bot の投稿として出し直して
+  採点する。
 """
 from __future__ import annotations
 
@@ -75,6 +77,12 @@ DEFAULT_DEBATE_CHANNEL_ID = 1582992330380541983
 BOT_ANSWER_KIND = "debate_bot_answer"
 BOT_ANSWER_POLL_SECONDS = 20
 BOT_ANSWER_ANCHOR_TEXT = "💬 Pちゃんが考え中…"
+
+
+def bot_answer_enabled() -> bool:
+    """Bot回答の依頼を出すかどうか。既定は無効（明示的に許可したときだけ有効）。"""
+    return os.environ.get("DEBATE_BOT_ANSWER_ENABLED", "").strip() in (
+        "1", "true", "True", "yes", "on")
 
 SECTION_MIN_COUNT = 5
 SECTION_MAX_COUNT = 8
@@ -930,11 +938,14 @@ class Debate(commands.Cog):
     async def _request_bot_answer(self, channel):
         """知人MuseへBotの回答を頼むタスクをキューへ入れる。
 
+        既定では無効で、目印の投稿も依頼も出さない。有効なときだけ
         対戦中は常に1件だけ待機させる。ユーザーが知人Museに
         「回答して」と言ったときだけ返信が来る。返信が来たら
         リプライを消して通常投稿として出し直し、Botの回答として
         受け付けて採点する（しりとりのBot用語と同じ形）。
         """
+        if not bot_answer_enabled():
+            return
         if self._bot_answer_pending:
             return
         battle = self.store.current()
