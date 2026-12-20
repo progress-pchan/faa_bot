@@ -1,6 +1,7 @@
 """英語限定ディベートバトル（cogs/debate.py）の単体テスト。"""
 import asyncio
 import json
+import os
 import random
 import sys
 import unittest
@@ -799,6 +800,10 @@ class BotAnswerTests(unittest.IsolatedAsyncioTestCase):
             "cogs.debate.BOT_ANSWER_POLL_SECONDS", 0.01)
         self._patch_poll.start()
         self.addCleanup(self._patch_poll.stop)
+        self._patch_env = patch.dict(
+            os.environ, {"DEBATE_BOT_ANSWER_ENABLED": "1"})
+        self._patch_env.start()
+        self.addCleanup(self._patch_env.stop)
         self._anchors = []
         self._sent = []
 
@@ -843,6 +848,15 @@ class BotAnswerTests(unittest.IsolatedAsyncioTestCase):
         content = build_bot_answer_task_content("Should uniforms be abolished?")
         self.assertIn("Should uniforms be abolished?", content)
         self.assertIn("「回答して」", content)
+
+    async def test_request_disabled_by_default(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        with patch.dict(os.environ, {}, clear=True):
+            await self.cog._request_bot_answer(self.channel)
+        self.channel.send.assert_not_awaited()
+        self.relay.enqueue_task.assert_not_awaited()
+        self.assertFalse(self.cog._bot_answer_pending)
+        self.assertIsNone(self.cog._bot_answer_task)
 
     async def test_request_enqueues_bot_answer_task(self):
         self.store.start_battle("Theme?", 1, 777, 1, target=5)
