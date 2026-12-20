@@ -12,8 +12,9 @@ Bot側の /voice/* キュー（cogs/relay_bridge.py）が担う。
   ものだけ処理し、処理中の次の発話は破棄する。
 - 録音は16kHzモノラルWAVにして /voice キューへ入れる（同一プロセスの
   RelayBridge へ直接渡す。HTTPの POST /voice/enqueue も同じ受け口）。
-- 返答音声はVM側で48kHzステレオ16bit PCM（WAV）に変換済みのものを
-  受け取り、ヘッダを除いて discord.py の AudioSource でそのまま流す。
+- 返答音声はVM側の24kHzモノラル16bit PCM WAV（48kステレオの1/4の
+  サイズ）を受け取り、48kHzステレオへ変換して discord.py の
+  AudioSource で流す。48kHzステレオWAVも受け付ける。
   FFmpeg / imageio-ffmpeg は使わない（Wispbyte 1GB diskで
   imageio-ffmpeg のwheel約68MBが入り切らずインストール失敗したため、
   2026-12-20）。
@@ -67,23 +68,37 @@ PLAYBACK_FRAME_BYTES = 48000 * 2 * 2 // 50
 
 
 def extract_pcm48_stereo(data: bytes) -> bytes:
-    """48kHzステレオ16bit PCM を取り出す。
+    """返答音声を48kHzステレオ16bit PCMに変換して取り出す。
 
-    WAV（VMデーモンの返答形式）ならヘッダを検証してPCM部を返し、
-    WAVでなければ生PCMとしてそのまま返す。形式が違うWAVは
-    ValueError（FFmpegなしでは変換できないため）。"""
-    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
-        with wave.open(io.BytesIO(data), "rb") as wav:
-            if (wav.getframerate() != PCM_SAMPLE_RATE
-                    or wav.getnchannels() != 2
-                    or wav.getsampwidth() != 2
-                    or wav.getcomptype() != "NONE"):
-                raise ValueError(
-                    "返答音声は48kHzステレオ16bit PCM WAVである必要があります"
-                    f"（実際: {wav.getframerate()}Hz {wav.getnchannels()}ch "
-                    f"{wav.getsampwidth() * 8}bit）")
-            return wav.readframes(wav.getnframes())
-    return data
+    WAVならヘッダを検証する。VMデーモンの現行形式は24kHzモノラル
+    （アップロード量を48kHzステレオの1/4にするため）で、48kHz
+    ステレオ・48kHzモノラル・24kHzステレオも変換して受け付ける。
+    WAVでなければ生PCM（48kHzステレオ）としてそのまま返す。
+    それ以外の形式は ValueError（FFmpegなしでは変換できないため）。"""
+    if not (data[:4] == b"RIFF" and data[8:12] == b"WAVE"):
+        return data
+    with wave.open(io.BytesIO(data), "rb") as wav:
+        rate, channels = wav.getframerate(), wav.getnchannels()
+        if (rate not in (24000, PCM_SAMPLE_RATE) or channels not in (1, 2)
+                or wav.getsampwidth() != 2 or wav.getcomptype() != "NONE"):
+            raise ValueError(
+                "返答音声は24/48kHz・モノラル/ステレオ16bit PCM WAVで"
+                f"ある必要があります（実際: {rate}Hz {channels}ch "
+                f"{wav.getsampwidth() * 8}bit）")
+        pcm = wav.readframes(wav.getnframes())
+    if rate == PCM_SAMPLE_RATE and channels == 2:
+        return pcm
+    samples = array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    repeat = PCM_SAMPLE_RATE // rate  # 24kHzなら2、48kHzなら1
+    out = array("h")
+    if channels == 1:
+        for sample in samples:
+            out.extend([sample, sample] * repeat)
+    else:
+        for i in range(0, len(samples) - 1, 2):
+            out.extend([samples[i], samples[i + 1]] * repeat)
+    return out.tobytes()
 
 
 class PcmAudioSource(discord.AudioSource):
@@ -115,6 +130,13 @@ def pcm_rms(pcm: bytes) -> float:
     if not samples:
         return 0.0
     return math.sqrt(sum(int(s) * int(s) for s in samples) / len(samples))
+
+
+def pcm_peak(pcm: bytes) -> int:
+    """16bit PCM の最大振幅（デバッグ用統計。音声自体は残さない）。"""
+    samples = array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    return max((abs(int(s)) for s in samples), default=0)
 
 
 def pcm48_stereo_to_wav16k(pcm: bytes) -> bytes:
@@ -205,9 +227,17 @@ class UtteranceSegmenter:
         """音声パケットを入れる。上限30秒に達したら区切って返す。"""
         if not pcm or not speaker_id:
             return None
-        if pcm_rms(pcm) < SILENCE_RMS:
-            return None  # 無音フレームは発話として数えない
         now = time.monotonic() if now is None else now
+        if pcm_rms(pcm) < SILENCE_RMS:
+            # 発話開始前の無音は数えない。発話中の無音は間として残す
+            # （除去すると音声が時間圧縮され文字起こしが崩れるため）。
+            # ただし無音区切りの判定時刻は更新しない。
+            with self._lock:
+                if (self._speaker_id is not None
+                        and self._speaker_id == str(speaker_id)
+                        and now - self._last_speech_at < self.silence_seconds):
+                    self._chunks.append(pcm)
+            return None
         with self._lock:
             if self._speaker_id is None:
                 self._speaker_id = str(speaker_id)
@@ -533,6 +563,10 @@ class VoiceChat(commands.Cog):
             "expires_at": time.time() + JOB_TTL_SECONDS,
             "expires_at_iso": (now + timedelta(seconds=JOB_TTL_SECONDS)).isoformat(),
         }
+        LOGGER.info(
+            "発話を区切りました: %.2f秒 rms=%.0f peak=%d",
+            utterance.duration, pcm_rms(utterance.pcm),
+            pcm_peak(utterance.pcm))
         wav = pcm48_stereo_to_wav16k(utterance.pcm)
         self._active_job_id = job_id
         status, payload = await relay.voice_service.enqueue_job(item, wav)
