@@ -1280,15 +1280,27 @@ class VoiceService:
     """
 
     def __init__(self, queue: VoiceQueue, play, notify, session_provider,
-                 reply_generator):
+                 reply_generator, on_job_finished=None):
         self.queue = queue
         self.play = play
         self.notify = notify
         self.session_provider = session_provider
         self.reply_generator = reply_generator
+        # ジョブ終了（再生・失敗・破棄）で処理中フラグを解放する通知先。
+        # 失敗通知（notify）とは分ける: 無音・期限切れは通知を出さないが、
+        # 解放まで止めると次の発話が期限切れまで捨てられ続けるため。
+        self.on_job_finished = on_job_finished
         self._delivering: set[str] = set()  # 再生中ジョブ（二重返却防止）
         self._play_tasks: set[asyncio.Task] = set()
         self._play_lock = asyncio.Lock()  # 再生の直列化（順番待ちキュー）
+
+    def _job_finished(self, job_id) -> None:
+        if self.on_job_finished is None:
+            return
+        try:
+            self.on_job_finished(str(job_id or ""))
+        except Exception:
+            LOGGER.debug("VCジョブ終了通知に失敗しました", exc_info=True)
 
     def current_session_id(self) -> str | None:
         try:
@@ -1378,6 +1390,7 @@ class VoiceService:
                 or str(item.get("session_id") or "") != current
                 or _voice_expired(item)):
             await self.queue.discard(str(job_id))
+            self._job_finished(job_id)
             return 409, {"error": "session mismatch or job expired"}
         if str(job_id) in self._delivering:
             return 409, {"error": "already delivering", "state": "processing"}
@@ -1405,6 +1418,7 @@ class VoiceService:
             return
         finally:
             self._delivering.discard(job_id)
+            self._job_finished(job_id)
         if not played:
             await self.queue.discard(job_id)
             return
@@ -1457,6 +1471,8 @@ class VoiceService:
             return 404, {"error": "unknown job_id"}
         if await self.queue.fail(str(job_id), reason) is None:
             return 409, {"error": "not processing", "state": item.get("state")}
+        # 無音・期限切れでも処理中フラグは必ず解放する（通知だけ出さない）
+        self._job_finished(job_id)
         if str(reason or "").strip() not in VOICE_SILENT_FAIL_REASONS:
             await self._notify_safely(item, "音声の返答に失敗しました。")
         return 200, {"ok": True}
@@ -1826,7 +1842,8 @@ class RelayBridge(commands.Cog):
         self.voice_service = VoiceService(
             self.voice_queue, self._play_voice_audio,
             self._post_voice_notice, self._voice_session_id,
-            self._generate_voice_reply)
+            self._generate_voice_reply,
+            on_job_finished=self._voice_job_finished)
         quiz_path = setting("RELAY_QUIZ_PATH", str(QUIZ_FILE_DEFAULT))
         self.quiz_store = ListeningQuizStore(quiz_path)
         self._quiz_lock = asyncio.Lock()
@@ -2822,10 +2839,13 @@ class RelayBridge(commands.Cog):
             return False
         return bool(await cog.play_reply(item, filename, data))
 
-    async def _post_voice_notice(self, item: dict, text: str):
+    def _voice_job_finished(self, job_id: str):
         cog = self._voice_cog()
         if cog is not None:
-            cog.job_finished(str(item.get("job_id") or ""))
+            cog.job_finished(str(job_id or ""))
+
+    async def _post_voice_notice(self, item: dict, text: str):
+        self._voice_job_finished(str(item.get("job_id") or ""))
         channel_id = item.get("channel_id") or item.get("voice_channel_id")
         if not channel_id:
             return

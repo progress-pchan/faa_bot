@@ -149,6 +149,7 @@ class VoiceServiceTests(unittest.IsolatedAsyncioTestCase):
         self.queue = VoiceQueue()
         self.played = []
         self.notices = []
+        self.finished = []
         self.session_id = "session-1"
 
         async def play(item, filename, data):
@@ -163,7 +164,8 @@ class VoiceServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.service = VoiceService(
             self.queue, play, notify,
-            lambda: self.session_id, reply_generator)
+            lambda: self.session_id, reply_generator,
+            on_job_finished=self.finished.append)
 
     async def _enqueue_and_claim(self, job=None):
         status, _ = await self.service.enqueue_job(job or make_job(), b"wav")
@@ -240,6 +242,11 @@ class VoiceServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 (await self.queue.get(f"job-{reason}"))["state"], "failed")
         self.assertEqual(self.notices, [])
+        # 通知は出さなくても処理中フラグ解放は必ず行う
+        # （解放しないと次の発話が捨てられ続ける）
+        self.assertEqual(
+            self.finished,
+            ["job-empty_transcript", "job-expired"])
 
     async def test_reply_validates_session_and_history(self):
         status, payload = await self.service.reply({
@@ -617,6 +624,24 @@ class PlaybackPauseTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await cog.play_reply(
             make_job(expires_at=time.time() - 1), "reply.wav", b"audio"))
         vc.play.assert_not_called()
+
+    async def test_play_reply_timeout_releases_recording_pause(self):
+        # after が呼ばれないまま止まっても録音停止が続かない
+        bot = MagicMock()
+        cog = VoiceChat(bot)
+        cog.session_id = "session-1"
+        cog._active_job_id = "job-1"
+        vc = MagicMock()
+        vc.is_connected.return_value = True
+        vc.play.side_effect = lambda source, after=None: None
+        cog.voice_client = vc
+        with patch("cogs.voice_chat.PLAYBACK_TIMEOUT_MARGIN_SECONDS", 0.01):
+            played = await cog.play_reply(make_job(), "reply.wav",
+                                          pcm_chunk(0.01))
+        self.assertTrue(played)
+        self.assertFalse(cog._recording_paused)
+        self.assertIsNone(cog._active_job_id)
+        vc.stop.assert_called_once()
 
     def test_packet_before_dave_ready_is_dropped(self):
         bot = MagicMock()
