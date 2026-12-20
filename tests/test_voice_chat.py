@@ -236,11 +236,34 @@ class VoiceHandlerAuthTests(unittest.IsolatedAsyncioTestCase):
 
     def test_voice_authorized(self):
         ok = SimpleNamespace(headers={"X-Voice-Key": "voice-secret"})
+        ok_tts_header = SimpleNamespace(headers={"X-Tts-Key": "voice-secret"})
         ng = SimpleNamespace(headers={"X-Voice-Key": "wrong"})
+        ng_tts_header = SimpleNamespace(headers={"X-Tts-Key": "wrong"})
         none = SimpleNamespace(headers={})
         self.assertTrue(self.cog._voice_authorized(ok))
+        self.assertTrue(self.cog._voice_authorized(ok_tts_header))
         self.assertFalse(self.cog._voice_authorized(ng))
+        self.assertFalse(self.cog._voice_authorized(ng_tts_header))
         self.assertFalse(self.cog._voice_authorized(none))
+
+    def test_voice_key_takes_priority_over_tts_key(self):
+        bot = SimpleNamespace(config={"VOICE_KEY": "voice-secret",
+                                       "TTS_KEY": "tts-secret"})
+        cog = RelayBridge(bot)
+        self.assertEqual(cog.voice_key, "voice-secret")
+        tts_value = SimpleNamespace(headers={"X-Tts-Key": "tts-secret"})
+        self.assertFalse(cog._voice_authorized(tts_value))
+
+    def test_tts_key_fallback_when_voice_key_unset(self):
+        bot = SimpleNamespace(config={"TTS_KEY": "tts-secret"})
+        cog = RelayBridge(bot)
+        self.assertEqual(cog.voice_key, "tts-secret")
+        ok = SimpleNamespace(headers={"X-Tts-Key": "tts-secret"})
+        ok_voice_header = SimpleNamespace(headers={"X-Voice-Key": "tts-secret"})
+        ng = SimpleNamespace(headers={"X-Tts-Key": "wrong"})
+        self.assertTrue(cog._voice_authorized(ok))
+        self.assertTrue(cog._voice_authorized(ok_voice_header))
+        self.assertFalse(cog._voice_authorized(ng))
 
     async def test_queue_and_reply_require_auth(self):
         request = SimpleNamespace(headers={}, query={}, remote="127.0.0.1")
