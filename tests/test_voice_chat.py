@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from cogs.relay_bridge import (
     RelayBridge,
+    affinity_tone_instruction,
     VoiceQueue,
     VoiceService,
     parse_voice_reply_output,
@@ -492,6 +493,31 @@ class VoiceReplyStructuredTests(unittest.IsolatedAsyncioTestCase):
         user_prompt = requests[-1]["messages"][1]["content"]
         self.assertNotIn("1365224970439098398", user_prompt)
         self.assertIn("話者: こんにちは", user_prompt)
+
+
+class AffinityToneTests(unittest.TestCase):
+    """好感度による口調段階（2026-12-20のすけ指示）。"""
+
+    def test_tiers(self):
+        self.assertIn("通常の進捗ちゃん口調", affinity_tone_instruction(None))
+        self.assertIn("通常の進捗ちゃん口調", affinity_tone_instruction(0))
+        self.assertIn("通常の進捗ちゃん口調", affinity_tone_instruction(19))
+        self.assertIn("通常の進捗ちゃん口調", affinity_tone_instruction(-19))
+        self.assertIn("丁寧に", affinity_tone_instruction(20))
+        self.assertIn("丁寧な口調", affinity_tone_instruction(100))
+        self.assertIn("丁寧な敬語", affinity_tone_instruction(300))
+        self.assertIn("かなり丁寧", affinity_tone_instruction(600))
+        self.assertIn("最上級に丁寧", affinity_tone_instruction(1000))
+        self.assertEqual(affinity_tone_instruction(1000),
+                         affinity_tone_instruction(5000))
+        self.assertIn("冷笑的で雑", affinity_tone_instruction(-20))
+        self.assertIn("強め", affinity_tone_instruction(-100))
+        self.assertIn("最大限に冷笑的", affinity_tone_instruction(-300))
+        for points in (-500, -50, 0, 50, 1000):
+            text = affinity_tone_instruction(points)
+            self.assertIn("事実の正確さ", text)
+            self.assertIn("リッチー", text)
+        self.assertIn("侮辱", affinity_tone_instruction(-500))
 
 
 class VoiceSayTests(unittest.IsolatedAsyncioTestCase):
