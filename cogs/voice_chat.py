@@ -12,9 +12,10 @@ Bot側の /voice/* キュー（cogs/relay_bridge.py）が担う。
   ものだけ処理し、処理中の次の発話は破棄する。
 - 録音は16kHzモノラルWAVにして /voice キューへ入れる（同一プロセスの
   RelayBridge へ直接渡す。HTTPの POST /voice/enqueue も同じ受け口）。
-- 返答音声はVM側の24kHzモノラル16bit PCM WAV（48kステレオの1/4の
-  サイズ）を受け取り、48kHzステレオへ変換して discord.py の
-  AudioSource で流す。48kHzステレオWAVも受け付ける。
+- 返答音声はVM側のOgg Opus（約40kbps、24kHzモノラルPCM WAVの
+  約1/12）を受け取り、Oggページを純Pythonで分解してOpusパケットを
+  そのまま流す（is_opus=True、再エンコードなし）。従来の24kHz
+  モノラル16bit PCM WAV・48kHzステレオWAVも受け付ける。
   FFmpeg / imageio-ffmpeg は使わない（Wispbyte 1GB diskで
   imageio-ffmpeg のwheel約68MBが入り切らずインストール失敗したため、
   2026-12-20）。
@@ -122,6 +123,62 @@ class PcmAudioSource(discord.AudioSource):
 
     def is_opus(self) -> bool:
         return False
+
+
+def parse_ogg_opus_packets(data: bytes) -> list[bytes]:
+    """Ogg Opus を Opus パケット列に分解する（純Python、FFmpeg不要）。
+
+    OpusHead / OpusTags ヘッダは除く。各パケットはエンコーダ側で
+    20msフレームになっている想定（discord.py の Opus 再生単位）。
+    Oggとして読めない・Opusでない場合は ValueError。"""
+    packets: list[bytes] = []
+    current = bytearray()
+    pos = 0
+    while pos < len(data):
+        if data[pos:pos + 4] != b"OggS" or pos + 27 > len(data):
+            raise ValueError("Ogg Opus として読めません")
+        segment_count = data[pos + 26]
+        segments = data[pos + 27:pos + 27 + segment_count]
+        if len(segments) != segment_count:
+            raise ValueError("Ogg Opus として読めません")
+        body_start = pos + 27 + segment_count
+        body = data[body_start:body_start + sum(segments)]
+        if len(body) != sum(segments):
+            raise ValueError("Ogg Opus として読めません")
+        offset = 0
+        for size in segments:
+            current += body[offset:offset + size]
+            offset += size
+            if size < 255:
+                packets.append(bytes(current))
+                current = bytearray()
+        pos = body_start + sum(segments)
+    if not packets or not packets[0].startswith(b"OpusHead"):
+        raise ValueError("Ogg Opus として読めません")
+    return [p for p in packets[1:]
+            if p and not p.startswith(b"OpusTags")]
+
+
+class OpusPacketSource(discord.AudioSource):
+    """Opusパケットを1フレーム（20ms）ずつ流す AudioSource。
+
+    is_opus=True のため discord.py は再エンコードせずそのまま送る。
+    libopus は受信デコードで既に使われている環境前提だが、送信側は
+    エンコーダ不要。"""
+
+    def __init__(self, packets: list[bytes]):
+        self._packets = packets
+        self._pos = 0
+
+    def read(self) -> bytes:
+        if self._pos >= len(self._packets):
+            return b""
+        packet = self._packets[self._pos]
+        self._pos += 1
+        return packet
+
+    def is_opus(self) -> bool:
+        return True
 
 
 def pcm_rms(pcm: bytes) -> float:
@@ -350,8 +407,14 @@ class VoiceChat(commands.Cog):
             self.job_finished(str(item.get("job_id") or ""))
             return False
         vc = self.voice_client
-        pcm = extract_pcm48_stereo(data)
-        source = PcmAudioSource(pcm)
+        if data[:4] == b"OggS":
+            packets = parse_ogg_opus_packets(data)
+            source = OpusPacketSource(packets)
+            audio_seconds = len(packets) * 0.02
+        else:
+            pcm = extract_pcm48_stereo(data)
+            source = PcmAudioSource(pcm)
+            audio_seconds = len(pcm) / (48000 * 2 * 2)
         done = asyncio.Event()
         loop = asyncio.get_running_loop()
         error: list[BaseException] = []
@@ -367,7 +430,7 @@ class VoiceChat(commands.Cog):
             vc.play(source, after=_after)
             # after が呼ばれないまま止まると録音停止と再生ロックが
             # 解放されず発話が届かなくなるため、音声長+余裕で打ち切る
-            timeout = len(pcm) / (48000 * 2 * 2) + PLAYBACK_TIMEOUT_MARGIN_SECONDS
+            timeout = audio_seconds + PLAYBACK_TIMEOUT_MARGIN_SECONDS
             try:
                 await asyncio.wait_for(done.wait(), timeout)
             except asyncio.TimeoutError:
