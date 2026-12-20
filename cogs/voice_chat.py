@@ -635,6 +635,11 @@ class VoiceChat(commands.Cog):
             "voice_channel_id": str(self.channel_id or ""),
             "author_id": utterance.speaker_id,
             "author": utterance.speaker_name,
+            # VMデーモンが読むキー名でも表示名を渡す（authorだけだと
+            # デーモン側で名前が取れずID文字列になっていた）。
+            "author_name": utterance.speaker_name,
+            "display_name": utterance.speaker_name,
+            "speaker_name": utterance.speaker_name,
             "format": "wav16k",
             "created_at": now.isoformat(),
             "expires_at": time.time() + JOB_TTL_SECONDS,
