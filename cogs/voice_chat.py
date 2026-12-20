@@ -57,6 +57,7 @@ DAVE_WAIT_SECONDS = 5.0        # DAVEハンドシェイク待ちの上限
 DAVE_POLL_SECONDS = 0.1
 AUTO_LEAVE_SECONDS = 30.0      # VCが空（Botだけ）になってから自動退出するまで
 TICK_SECONDS = 0.1
+PLAYBACK_TIMEOUT_MARGIN_SECONDS = 5.0  # 再生完了通知待ちの余裕
 PCM_SAMPLE_RATE = 48000        # voice-recv の PCM（48kHzステレオ16bit）
 WAV_SAMPLE_RATE = 16000        # SenseVoice入力に合わせる
 SILENCE_RMS = 30               # これ未満のRMSは無音フレームとして扱う
@@ -339,14 +340,18 @@ class VoiceChat(commands.Cog):
         再生が終わるまで待って True。再生しなかった場合は False。
         """
         if not self.session_active:
+            self.job_finished(str(item.get("job_id") or ""))
             return False
         if str(item.get("session_id") or "") != str(self.session_id):
+            self.job_finished(str(item.get("job_id") or ""))
             return False
         expires_at = item.get("expires_at")
         if isinstance(expires_at, (int, float)) and time.time() > float(expires_at):
+            self.job_finished(str(item.get("job_id") or ""))
             return False
         vc = self.voice_client
-        source = PcmAudioSource(extract_pcm48_stereo(data))
+        pcm = extract_pcm48_stereo(data)
+        source = PcmAudioSource(pcm)
         done = asyncio.Event()
         loop = asyncio.get_running_loop()
         error: list[BaseException] = []
@@ -360,7 +365,16 @@ class VoiceChat(commands.Cog):
         self.segmenter.clear()
         try:
             vc.play(source, after=_after)
-            await done.wait()
+            # after が呼ばれないまま止まると録音停止と再生ロックが
+            # 解放されず発話が届かなくなるため、音声長+余裕で打ち切る
+            timeout = len(pcm) / (48000 * 2 * 2) + PLAYBACK_TIMEOUT_MARGIN_SECONDS
+            try:
+                await asyncio.wait_for(done.wait(), timeout)
+            except asyncio.TimeoutError:
+                LOGGER.warning("VC再生の完了通知が来ないため打ち切ります")
+                stop = getattr(vc, "stop", None)
+                if callable(stop):
+                    stop()
         finally:
             self._recording_paused = False
             self.segmenter.clear()
