@@ -1179,6 +1179,8 @@ class VoiceService:
         self.notify = notify
         self.session_provider = session_provider
         self.reply_generator = reply_generator
+        self._delivering: set[str] = set()  # 再生中ジョブ（二重返却防止）
+        self._play_tasks: set[asyncio.Task] = set()
 
     def current_session_id(self) -> str | None:
         try:
@@ -1269,16 +1271,33 @@ class VoiceService:
                 or _voice_expired(item)):
             await self.queue.discard(str(job_id))
             return 409, {"error": "session mismatch or job expired"}
+        if str(job_id) in self._delivering:
+            return 409, {"error": "already delivering", "state": "processing"}
+        # 再生完了までHTTP応答を待たせない。待たせるとVM側の
+        # アップロード時間が再生時間分だけ伸び（実測9〜17秒）、
+        # その間デーモンが次の発話を処理できないため、再生は
+        # バックグラウンドで行い、受理した時点で応答する。
+        self._delivering.add(str(job_id))
+        task = asyncio.create_task(
+            self._play_and_complete(item, Path(filename).name, data))
+        self._play_tasks.add(task)
+        task.add_done_callback(self._play_tasks.discard)
+        return 200, {"ok": True, "playing": True}
+
+    async def _play_and_complete(self, item: dict, filename: str, data: bytes):
+        job_id = str(item.get("job_id") or "")
         try:
-            played = await self.play(item, Path(filename).name, data)
+            played = await self.play(item, filename, data)
         except Exception:
             LOGGER.exception("返答音声の再生に失敗しました (job_id=%s)", job_id)
-            return 502, {"error": "failed to play"}
+            await self.queue.fail(job_id, "failed to play")
+            return
+        finally:
+            self._delivering.discard(job_id)
         if not played:
-            await self.queue.discard(str(job_id))
-            return 409, {"error": "session mismatch or job expired"}
-        await self.queue.complete(str(job_id))
-        return 200, {"ok": True}
+            await self.queue.discard(job_id)
+            return
+        await self.queue.complete(job_id)
 
     async def fail(self, job_id, reason: str = "") -> tuple[int, dict]:
         item = await self.queue.get(str(job_id))

@@ -5,5 +5,5 @@ pymupdf<2
 pillow
 pykakasi>=2.2
 e2k>=0.8
-davey>=0.1.0
+davey>=0.1.6,<0.2  # 0.2系はdiscord.py 2.7.1と非互換（発話表示のみで聞こえない）
 discord-ext-voice-recv @ git+https://github.com/imayhaveborkedit/discord-ext-voice-recv.git@e0cc062ee2fe10311ffacdd4a4d00de707d6b1a7
