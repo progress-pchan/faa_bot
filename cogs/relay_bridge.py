@@ -328,6 +328,58 @@ VOICE_FORMAT_SYSTEM_PROMPT = (
 )
 
 
+def affinity_tone_instruction(points) -> str:
+    """好感度に応じた口調指示（2026-12-20のすけ指示）。
+
+    0付近（-19〜19）は通常の進捗ちゃん口調、20以上は丁寧で
+    100/300/600/1000と上がるほど丁寧に（1000が最大、それ以上は
+    1000扱い）、-20以下は冷笑的で雑な態度で下がるほど強くする。
+    ただし侮辱・攻撃的表現は使わず、事実の正確さと作業完了を
+    口調より優先する。テニス・リッチーの崇拝調は従来通り優先。
+    points が取れない（None）場合は通常口調の指示を返す。
+    """
+    base = ("事実の正確さと作業の完了は口調より優先してください。"
+            "テニス・リッチーに関する話題だけはこの口調指示より"
+            "崇め奉る調子を優先してください。")
+    if points is None:
+        return "相手への口調は通常の進捗ちゃん口調で。" + base
+    try:
+        points = int(points)
+    except (TypeError, ValueError):
+        return "相手への口調は通常の進捗ちゃん口調で。" + base
+    if points >= 1000:
+        tone = ("相手への好感度が最大級です。最上級に丁寧な敬語で、"
+                "尊敬語と謙譲語を自然に使い、丁重に接してください。"
+                "進捗ちゃんらしさは残しつつ、粗い言い回しは避けてください。")
+    elif points >= 600:
+        tone = ("相手への好感度がとても高いです。かなり丁寧な敬語で、"
+                "相手を立てる言い回しを多めに使ってください。")
+    elif points >= 300:
+        tone = ("相手への好感度が高いです。丁寧な敬語を基本に、"
+                "柔らかく配慮のある言い回しにしてください。")
+    elif points >= 100:
+        tone = ("相手への好感度が高めです。です・ます調の丁寧な口調で、"
+                "親しみと敬意を込めて話してください。")
+    elif points >= 20:
+        tone = ("相手への好感度がやや高いです。です・ます調で丁寧に"
+                "話してください。")
+    elif points >= -19:
+        tone = "相手への口調は通常の進捗ちゃん口調で。"
+    elif points >= -99:
+        tone = ("相手への好感度が低いです。少し冷笑的で雑な態度で、"
+                "ぶっきらぼうに短く返してください。ただし侮辱や"
+                "攻撃的な表現は使わないでください。")
+    elif points >= -299:
+        tone = ("相手への好感度がかなり低いです。冷笑的で雑な態度を"
+                "強め、面倒そうに素っ気なく返してください。ただし"
+                "侮辱や攻撃的な表現は使わないでください。")
+    else:
+        tone = ("相手への好感度が最低級です。最大限に冷笑的で雑な態度で、"
+                "投げやりに短く返してください。ただし侮辱や攻撃的な"
+                "表現、人格否定は使わないでください。")
+    return tone + base
+
+
 def _truncate_voice_text(text: str, max_chars: int) -> str:
     """読み上げ文を上限で切り、できるだけ文の区切りで終える。"""
     text = str(text or "").strip()
@@ -859,6 +911,7 @@ class RelayService:
             "kind": item.get("kind", "mention"),
             "payload": item.get("payload", {}),
             "attachments": item.get("attachments", []),
+            "affinity_points": item.get("affinity_points"),
         } for item in items]
 
     async def reply(self, event_id, text, reaction=None) -> tuple[int, dict]:
@@ -1961,6 +2014,29 @@ class RelayBridge(commands.Cog):
         context.reverse()
         return context
 
+    def _affinity_points(self, user_id) -> int | None:
+        """話者・投稿者の好感度。取れなければ None（通常口調）。"""
+        try:
+            uid = int(user_id or 0)
+        except (TypeError, ValueError):
+            return None
+        if not uid:
+            return None
+        get_cog = getattr(self.bot, "get_cog", None)
+        affinity = get_cog("Affinity") if callable(get_cog) else None
+        if affinity is None:
+            return None
+        try:
+            points_of = getattr(affinity, "points_of", None)
+            if callable(points_of):
+                return points_of(uid)
+            row = affinity.db.execute(
+                "SELECT points FROM affinity WHERE user_id=?",
+                (uid,)).fetchone()
+            return int(row[0]) if row else 0
+        except Exception:
+            return None
+
     async def enqueue_mention(self, message: discord.Message, question: str) -> bool:
         """通常メンションをキューへ保存する（直前8件の文脈つき）。"""
         return await self.queue.enqueue({
@@ -1972,6 +2048,7 @@ class RelayBridge(commands.Cog):
             "content": question,
             "created_at": message.created_at.astimezone(JST).isoformat(),
             "context": await self._context_for(message),
+            "affinity_points": self._affinity_points(message.author.id),
         })
 
     async def enqueue_dm(self, message: discord.Message, question: str) -> bool:
@@ -1992,6 +2069,7 @@ class RelayBridge(commands.Cog):
             "content": question,
             "created_at": message.created_at.astimezone(JST).isoformat(),
             "context": await self._context_for(message),
+            "affinity_points": self._affinity_points(message.author.id),
             "attachments": [
                 dm_attachment_payload(
                     filename=attachment.filename, url=attachment.url,
@@ -2929,6 +3007,8 @@ class RelayBridge(commands.Cog):
         else:
             prompt += f"{speaker_name}: {text}"
             system_prompt = VOICE_REPLY_SYSTEM_PROMPT
+        system_prompt = system_prompt + affinity_tone_instruction(
+            self._affinity_points(speaker.get("speaker_id")))
         request = {
             "model": model,
             "messages": [
