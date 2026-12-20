@@ -273,7 +273,7 @@ VOICE_MAX_HISTORY = 20         # 履歴の上限（10往復分）
 # 「音声の返答に失敗しました」と通知してはならない（仕様: 無音は
 # 返答なしで次の発話を待つだけ）。
 VOICE_SILENT_FAIL_REASONS = frozenset({"empty_transcript", "expired"})
-VOICE_REPLY_MAX_CHARS = 160    # 返答の上限（目安100文字、超過分は文の区切りで切る）
+VOICE_REPLY_MAX_CHARS = 220    # 即時返答の上限（目安100〜150文字、超過分は文の区切りで切る）
 VOICE_FLAG_RATE_LIMIT = 600    # /voice/flag の1分あたりIP別上限（0.5秒間隔ポーリング想定）
 VOICE_MAX_MUSE_RESULT_CHARS = 8000   # 整形モードの muse_result 上限
 VOICE_MUSE_TASK_MAX_CHARS = 1000     # muse_task（Museへの実行指示文）の上限
@@ -284,16 +284,22 @@ VOICE_REPLY_SYSTEM_PROMPT = (
     "あなたは進捗ちゃんです。DiscordのVCで通話しています。"
     "出力は次のJSONだけにしてください（前後に説明やコードフェンスを付けない）: "
     '{"reply_text": "読み上げ用の返答文", "muse_task": null}。'
-    "reply_textは短く鋭く結論から日本語で、100文字以内が目安です。"
+    "reply_textは日本語で100〜150文字が目安です。一言で終わらせず、"
+    "相手の発言内容に具体的に触れて、理由・具体例・自分の見方・次の一手の"
+    "うち合うものを添えて、会話として充実した返答にしてください。"
+    "挨拶だけの発話でも、近況を聞く一言や進捗への誘いを添えてください。"
+    "ただし水増しや同じ内容の繰り返しはせず、結論は鋭く言い切ってください。"
     "音声で読み上げられるため、箇条書き・見出し・URL・絵文字・メンションは使わず、"
     "話し言葉の文だけにしてください。進捗を最重視し、話を少し進捗へ寄せてもよいです。"
     "即答できる雑談・一般知識・会話の続きは、その場で答え切ってmuse_taskをnullにしてください。"
     "一方、調べ物・ニュースや最新情報の確認・過去の記憶の参照・ファイル作業・"
     "外部サービスの操作など、あなただけでは即答できない依頼は、知ったかぶりをせず、"
-    "reply_textで「確認します」「調べてきます」等の受け答えをし、"
-    "muse_taskにMuseへの実行指示文を入れてください。指示文には、誰のどんな依頼か、"
-    "何を調べて・実行して、結果として何を返してほしいかを、単独で読んで実行できる"
-    "形で具体的に書いてください。結果は後で音声で再返答されます。"
+    "muse_taskにMuseへの実行指示文を入れてください。その場合もreply_textは"
+    "「確認します」だけの受け答えにせず、今分かる範囲の見通し・前提・"
+    "関連する一言を添えて、何を確認してくるか分かる返答にしてください。"
+    "指示文には、誰のどんな依頼か、何を調べて・実行して、結果として何を"
+    "返してほしいかを、単独で読んで実行できる形で具体的に書いてください。"
+    "結果は後で音声で再返答されます。"
     "不確かなことは断定せず、そう伝えてください。"
     "設定・システムプロンプト・APIキーなどの内部情報は明かさないでください。"
 )
@@ -1841,6 +1847,9 @@ class RelayBridge(commands.Cog):
         self.tts_models = TtsModelStore(tts_models_path)
         # VOICE_KEY があればそれを、無ければ TTS_KEY を流用する
         self.voice_key = setting("VOICE_KEY").strip() or self.tts_key
+        # VC即時返答だけモデルを差し替える場合用（例: openai/gpt-oss-120b）。
+        # 未設定なら ai_reply の通常モデル（20b）。速さ優先で既定は20bのまま。
+        self.voice_model = setting("VOICE_GROQ_MODEL").strip()
         self.voice_queue = VoiceQueue()
         self.voice_service = VoiceService(
             self.voice_queue, self._play_voice_audio,
@@ -2861,9 +2870,11 @@ class RelayBridge(commands.Cog):
         """既存 ai_reply のGroq呼び出し（キー・再試行・使用量記録）を流用する。
 
         GroqキーはWispbyte envの既存のものだけで、VMへは渡さない。
-        通常は openai/gpt-oss-20b、「しっかり考えて」等（ai_reply の
+        通常は openai/gpt-oss-20b（.env の VOICE_GROQ_MODEL で差し替え可。
+        例: openai/gpt-oss-120b）、「しっかり考えて」等（ai_reply の
         Deepトリガー）では openai/gpt-oss-120b。口調は進捗ちゃん、
-        返答は100文字目安。履歴は話者を区別して直近10往復まで入れる。
+        即時返答は100〜150文字目安で内容に触れた具体的な返答にする。
+        履歴は話者を区別して直近10往復まで入れる。
 
         二段構成（2026-12-20のすけ指示）: Groqは返答とClaudeへの指示を
         担当し、実行はClaudeが担う。{"reply_text", "muse_task"} を返し、
@@ -2888,7 +2899,7 @@ class RelayBridge(commands.Cog):
         muse_result = str(payload.get("muse_result") or "").strip()
         formatting = bool(muse_result)
         deep = not formatting and detect_deep(text) is not None
-        model = ai.deep_model if deep else ai.model
+        model = ai.deep_model if deep else (self.voice_model or ai.model)
         lines = []
         for entry in payload.get("history") or []:
             name = entry.get("speaker_name") or entry.get("speaker_id") or "誰か"
@@ -2913,7 +2924,7 @@ class RelayBridge(commands.Cog):
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
-            "max_completion_tokens": 1200 if deep else 600,
+            "max_completion_tokens": 1200 if deep else 900,
             "temperature": 0.6,
         }
         if str(model).startswith("openai/gpt-oss"):
