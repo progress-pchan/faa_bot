@@ -16,7 +16,9 @@ from cogs.relay_bridge import (
 )
 from cogs.voice_chat import (
     PLAYBACK_FRAME_BYTES,
+    OpusPacketSource,
     PcmAudioSource,
+    parse_ogg_opus_packets,
     UtteranceSegmenter,
     VoiceChat,
     extract_pcm48_stereo,
@@ -176,13 +178,13 @@ class VoiceServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_flag_reports_pending_and_session(self):
         flag = await self.service.flag()
-        self.assertEqual(flag, {"pending": False, "session_active": True})
+        self.assertEqual(flag, {"pending": False, "session_active": True, "opus_upload": True})
         await self.service.enqueue_job(make_job(), b"wav")
         flag = await self.service.flag()
-        self.assertEqual(flag, {"pending": True, "session_active": True})
+        self.assertEqual(flag, {"pending": True, "session_active": True, "opus_upload": True})
         self.session_id = None
         flag = await self.service.flag()
-        self.assertEqual(flag, {"pending": False, "session_active": False})
+        self.assertEqual(flag, {"pending": False, "session_active": False, "opus_upload": True})
 
     async def test_enqueue_rejects_other_session_and_duplicates(self):
         status, _ = await self.service.enqueue_job(
@@ -316,7 +318,7 @@ class VoiceHandlerAuthTests(unittest.IsolatedAsyncioTestCase):
         response = await self.cog._handle_voice_flag(request)
         self.assertEqual(response.status, 200)
         payload = json.loads(response.text)
-        self.assertEqual(payload, {"pending": False, "session_active": False})
+        self.assertEqual(payload, {"pending": False, "session_active": False, "opus_upload": True})
 
 
 class ParseVoiceReplyOutputTests(unittest.TestCase):
@@ -703,6 +705,58 @@ class PcmPlaybackTests(unittest.TestCase):
         self.assertEqual([len(f) for f in frames],
                          [PLAYBACK_FRAME_BYTES] * 3)
         self.assertFalse(source.is_opus())
+        self.assertEqual(source.read(), b"")
+
+
+def ogg_page(packets, sequence=0):
+    """テスト用に最小のOggページを組み立てる（CRCは検証されない）。"""
+    segments = []
+    body = bytearray()
+    for packet in packets:
+        body += packet
+        remaining = len(packet)
+        while remaining >= 255:
+            segments.append(255)
+            remaining -= 255
+        segments.append(remaining)
+    header = (b"OggS" + bytes([0, 0]) + (0).to_bytes(8, "little")
+              + (1).to_bytes(4, "little") + sequence.to_bytes(4, "little")
+              + (0).to_bytes(4, "little") + bytes([len(segments)])
+              + bytes(segments))
+    return header + bytes(body)
+
+
+class OpusPlaybackTests(unittest.TestCase):
+    """Ogg Opusを分解してパケットのまま流す（再エンコードなし）。"""
+
+    def _ogg_opus(self, frames):
+        head = b"OpusHead" + bytes([1, 1]) + (312).to_bytes(2, "little") \
+            + (24000).to_bytes(4, "little") + (0).to_bytes(2, "little") \
+            + bytes([0])
+        tags = b"OpusTags" + (0).to_bytes(4, "little") \
+            + (0).to_bytes(4, "little")
+        return ogg_page([head, tags], 0) + ogg_page(frames, 1)
+
+    def test_parse_strips_headers_and_keeps_packets(self):
+        frames = [bytes([0x78, 1, 2, 3]), bytes([0x78, 4, 5])]
+        self.assertEqual(
+            parse_ogg_opus_packets(self._ogg_opus(frames)), frames)
+
+    def test_parse_packet_spanning_segments(self):
+        frame = bytes([0x78]) + b"x" * 600
+        self.assertEqual(
+            parse_ogg_opus_packets(self._ogg_opus([frame])), [frame])
+
+    def test_parse_rejects_non_ogg(self):
+        with self.assertRaises(ValueError):
+            parse_ogg_opus_packets(b"RIFF....WAVEfmt ")
+
+    def test_source_reads_packets_and_is_opus(self):
+        frames = [b"a", b"bb"]
+        source = OpusPacketSource(frames)
+        self.assertTrue(source.is_opus())
+        self.assertEqual(source.read(), b"a")
+        self.assertEqual(source.read(), b"bb")
         self.assertEqual(source.read(), b"")
 
 
