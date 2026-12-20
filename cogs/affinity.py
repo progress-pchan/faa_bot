@@ -208,6 +208,13 @@ class Affinity(commands.Cog):
         self._rank_cache.clear()
         return delta
 
+    def points_of(self, user_id: int) -> int:
+        """現在の好感度ポイント。未登録は0。口調判定など読み取り用。"""
+        row = self.db.execute(
+            "SELECT points FROM affinity WHERE user_id=?",
+            (int(user_id),)).fetchone()
+        return int(row[0]) if row else 0
+
     def adjust_by_admin(self, user_id: int, amount: int, actor_id: int, guild_id: int,
                         message_id: int, reason: str, now: datetime) -> tuple[int, int] | None:
         """調整・監査履歴・処理済み印を同時保存する。日次上限やタスク利用状態は変えない。"""
