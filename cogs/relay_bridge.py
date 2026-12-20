@@ -88,12 +88,15 @@ VC通話（/voice join・leave、cogs/voice_chat.py）も同じサーバーで�
 BotがVCで録音した発話（16kHzモノラルWAV）をキューへ入れ、VMデーモンが
 文字起こし・音声合成して返答音声を戻し、BotがVCで再生する。返答文の生成は
 GroqキーをVMへ渡さないためBot側の POST /voice/reply で行う（既存
-cogs/ai_reply.py のGroq呼び出しを流用）。キーは TTS_KEY とも別の VOICE_KEY。
+cogs/ai_reply.py のGroq呼び出しを流用）。キーは VOICE_KEY が設定されていれば
+それを、無ければ TTS_KEY を流用する（2026-12-20のすけ決定）。
 
 設定（リレーと同じ流儀。bot.config 優先、os.environ はフォールバック）:
-  VOICE_KEY        VC通話用キー（未設定ならVC通話は無効）
+  VOICE_KEY        VC通話用キー（任意。未設定なら TTS_KEY を流用し、
+                   どちらも未設定ならVC通話は無効）
 
-API（キーは X-Voice-Key ヘッダー。/voice/flag のみ未認証）:
+API（キーは X-Voice-Key / X-Tts-Key のどちらのヘッダーでも可。
+/voice/flag のみ未認証）:
   POST /voice/enqueue  multipart（job_id, session_id, guild_id, channel_id,
                        voice_channel_id, author_id, author?, format,
                        created_at, expires_at, file）録音済み音声を入れる。
@@ -1625,7 +1628,8 @@ class RelayBridge(commands.Cog):
                                       self._post_notice)
         tts_models_path = setting("TTS_MODELS_PATH", str(TTS_MODELS_FILE_DEFAULT))
         self.tts_models = TtsModelStore(tts_models_path)
-        self.voice_key = setting("VOICE_KEY").strip()
+        # VOICE_KEY があればそれを、無ければ TTS_KEY を流用する
+        self.voice_key = setting("VOICE_KEY").strip() or self.tts_key
         self.voice_queue = VoiceQueue()
         self.voice_service = VoiceService(
             self.voice_queue, self._play_voice_audio,
@@ -1647,7 +1651,7 @@ class RelayBridge(commands.Cog):
 
     async def cog_load(self):
         if not self.key and not self.tts_key and not self.voice_key:
-            LOGGER.info("RELAY_KEY / TTS_KEY / VOICE_KEY が未設定のため、ブリッジは無効です")
+            LOGGER.info("RELAY_KEY / TTS_KEY が未設定のため、ブリッジは無効です")
             return
         app = web.Application(client_max_size=TTS_MAX_AUDIO_BYTES + 1024 * 1024)
         if self.key:
@@ -2697,7 +2701,9 @@ class RelayBridge(commands.Cog):
     # ---------- VC通話 HTTPハンドラ ----------
 
     def _voice_authorized(self, request: web.Request) -> bool:
-        return key_matches(request.headers.get("X-Voice-Key"), self.voice_key)
+        # VMデーモンは既存の faa-tts 保管キー（TTS_KEY）を X-Tts-Key で送る
+        return (key_matches(request.headers.get("X-Voice-Key"), self.voice_key)
+                or key_matches(request.headers.get("X-Tts-Key"), self.voice_key))
 
     async def _handle_voice_flag(self, request: web.Request) -> web.Response:
         # 未認証。VCセッション中は0.5〜1秒間隔で叩かれるため上限は緩め
