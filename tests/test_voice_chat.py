@@ -440,6 +440,11 @@ class VoiceReplyStructuredTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("100〜150文字", system)
         self.assertIn("一言で終わらせず", system)
         self.assertIn("今分かる範囲の見通し", system)
+        # 話者名は自然な場面で呼び、毎回は呼ばない
+        self.assertIn("自然な場面では", system)
+        self.assertIn("毎回は呼ばず", system)
+        self.assertIn("話者: 今日のニュース教えて",
+                      requests[0]["messages"][1]["content"])
         self.assertEqual(requests[0]["model"], "openai/gpt-oss-20b")
 
         result = await cog._generate_voice_reply(
@@ -473,6 +478,20 @@ class VoiceReplyStructuredTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[-1]["model"], "openai/gpt-oss-120b")
         # 120bでも即時返答は速さ優先で reasoning_effort=low のまま
         self.assertEqual(requests[-1]["reasoning_effort"], "low")
+
+        # 表示名が取れずIDが来た場合はIDで呼ばせない
+        contents.append('{"reply_text": "こんにちは。", "muse_task": null}')
+        result = await cog._generate_voice_reply(
+            {"session_id": "session-1",
+             "speaker": {"speaker_id": "1365224970439098398",
+                         "speaker_name": "1365224970439098398"},
+             "history": [{"speaker_id": "1365224970439098398",
+                          "speaker_name": "1365224970439098398",
+                          "text": "前の発話"}],
+             "text": "こんにちは", "muse_result": None})
+        user_prompt = requests[-1]["messages"][1]["content"]
+        self.assertNotIn("1365224970439098398", user_prompt)
+        self.assertIn("話者: こんにちは", user_prompt)
 
 
 class VoiceSayTests(unittest.IsolatedAsyncioTestCase):
