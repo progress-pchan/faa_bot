@@ -8,7 +8,12 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from cogs.relay_bridge import RelayBridge, VoiceQueue, VoiceService
+from cogs.relay_bridge import (
+    RelayBridge,
+    VoiceQueue,
+    VoiceService,
+    parse_voice_reply_output,
+)
 from cogs.voice_chat import (
     PLAYBACK_FRAME_BYTES,
     PcmAudioSource,
@@ -246,6 +251,8 @@ class VoiceServiceTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(status, 200)
         self.assertEqual(payload["reply_text"], "進捗しなさい！")
+        # 旧形式（文字列だけ）の生成器では muse_task は None
+        self.assertIsNone(payload["muse_task"])
         status, _ = await self.service.reply({
             "session_id": "session-2", "speaker": {}, "history": [],
             "text": "こんにちは",
@@ -295,6 +302,7 @@ class VoiceHandlerAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.cog._handle_voice_queue(request)).status, 401)
         self.assertEqual((await self.cog._handle_voice_reply(request)).status, 401)
         self.assertEqual((await self.cog._handle_voice_fail(request)).status, 401)
+        self.assertEqual((await self.cog._handle_voice_say(request)).status, 401)
 
     async def test_flag_is_unauthenticated_and_has_session_active(self):
         request = SimpleNamespace(headers={}, query={}, remote="127.0.0.1")
@@ -302,6 +310,272 @@ class VoiceHandlerAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         payload = json.loads(response.text)
         self.assertEqual(payload, {"pending": False, "session_active": False})
+
+
+class ParseVoiceReplyOutputTests(unittest.TestCase):
+    """Groqの構造化出力 {reply_text, muse_task} のパース。"""
+
+    def test_immediate_answer_has_no_muse_task(self):
+        reply, task = parse_voice_reply_output(
+            '{"reply_text": "進捗しなさい！", "muse_task": null}')
+        self.assertEqual(reply, "進捗しなさい！")
+        self.assertIsNone(task)
+
+    def test_delegated_request_has_muse_task(self):
+        reply, task = parse_voice_reply_output(
+            '{"reply_text": "確認します。",'
+            ' "muse_task": "今日のニュースを調べて要約して"}')
+        self.assertEqual(reply, "確認します。")
+        self.assertEqual(task, "今日のニュースを調べて要約して")
+
+    def test_code_fence_and_surrounding_text(self):
+        reply, task = parse_voice_reply_output(
+            '```json\n{"reply_text": "はい。", "muse_task": "調べて"}\n```')
+        self.assertEqual((reply, task), ("はい。", "調べて"))
+
+    def test_empty_and_null_string_muse_task_normalized(self):
+        for raw in ('{"reply_text": "はい。", "muse_task": ""}',
+                    '{"reply_text": "はい。", "muse_task": "null"}',
+                    '{"reply_text": "はい。"}'):
+            reply, task = parse_voice_reply_output(raw)
+            self.assertEqual(reply, "はい。")
+            self.assertIsNone(task)
+
+    def test_parse_failure_falls_back_to_plain_reply(self):
+        # JSONでない・壊れている場合は従来通り全文が reply_text
+        for raw in ("ただの返答です。", '{"reply_text": "壊れたJSON"',
+                    '{"muse_task": "指示だけ"}'):
+            reply, task = parse_voice_reply_output(raw)
+            self.assertEqual(reply, raw)
+            self.assertIsNone(task)
+
+
+class VoiceReplyStructuredTests(unittest.IsolatedAsyncioTestCase):
+    """二段構成: muse_task判定と整形モード（muse_result）。"""
+
+    def _service(self, generator):
+        return VoiceService(VoiceQueue(), AsyncMock(return_value=True),
+                            AsyncMock(), lambda: "session-1", generator)
+
+    async def test_reply_returns_muse_task(self):
+        async def generator(payload):
+            self.assertIsNone(payload["muse_result"])
+            return {"reply_text": "確認します。",
+                    "muse_task": "今日のニュースを調べて要約して"}
+
+        status, payload = await self._service(generator).reply({
+            "session_id": "session-1", "speaker": {}, "history": [],
+            "text": "今日のニュース教えて"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {
+            "reply_text": "確認します。",
+            "muse_task": "今日のニュースを調べて要約して"})
+
+    async def test_format_mode_without_text_forces_no_muse_task(self):
+        seen = {}
+
+        async def generator(payload):
+            seen.update(payload)
+            return {"reply_text": "ニュースの件だけど、晴れだよ。",
+                    "muse_task": "余計な指示"}
+
+        status, payload = await self._service(generator).reply({
+            "session_id": "session-1", "speaker": {}, "history": [],
+            "muse_result": "今日は晴れです（出典略）"})
+        self.assertEqual(status, 200)
+        self.assertEqual(seen["muse_result"], "今日は晴れです（出典略）")
+        self.assertEqual(payload["reply_text"], "ニュースの件だけど、晴れだよ。")
+        self.assertIsNone(payload["muse_task"])
+
+    async def test_reply_requires_text_or_muse_result(self):
+        service = self._service(AsyncMock(return_value="はい。"))
+        status, _ = await service.reply({"session_id": "session-1"})
+        self.assertEqual(status, 400)
+        status, _ = await service.reply({
+            "session_id": "session-1", "muse_result": "x" * 8001})
+        self.assertEqual(status, 400)
+
+    async def test_generate_voice_reply_prompts_and_parse(self):
+        """Groqへの指示（判定・整形の話題一言）と応答パースの通し。"""
+        requests = []
+        contents = [
+            '{"reply_text": "確認します。", "muse_task": "ニュースを調べて"}',
+            "ニュースの件だけど、今日は晴れだよ。",
+            "JSONじゃない返答",
+        ]
+
+        async def fake_groq(request, speaker_id):
+            requests.append(request)
+            return {"choices": [{"message": {"content": contents.pop(0)}}]}
+
+        ai = SimpleNamespace(api_key="key", session=object(),
+                             model="openai/gpt-oss-20b",
+                             deep_model="openai/gpt-oss-120b",
+                             _groq=fake_groq)
+        bot = SimpleNamespace(
+            config={},
+            get_cog=lambda name: ai if name == "AIReply" else None)
+        cog = RelayBridge(bot)
+        base = {"session_id": "session-1",
+                "speaker": {"speaker_id": "7", "speaker_name": "話者"},
+                "history": []}
+
+        result = await cog._generate_voice_reply(
+            {**base, "text": "今日のニュース教えて", "muse_result": None})
+        self.assertEqual(result, {"reply_text": "確認します。",
+                                  "muse_task": "ニュースを調べて"})
+        system = requests[0]["messages"][0]["content"]
+        self.assertIn("muse_task", system)
+        self.assertIn("即答できない", system)
+
+        result = await cog._generate_voice_reply(
+            {**base, "text": "今日のニュース教えて",
+             "muse_result": "今日は晴れです"})
+        self.assertEqual(result, {
+            "reply_text": "ニュースの件だけど、今日は晴れだよ。",
+            "muse_task": None})
+        system = requests[1]["messages"][0]["content"]
+        # 複数依頼の結果が混線しないよう冒頭に話題の一言を指示する
+        self.assertIn("冒頭に話題が分かる一言", system)
+        self.assertIn("200文字", system)
+        self.assertIn("今日は晴れです",
+                      requests[1]["messages"][1]["content"])
+
+        # JSONパース失敗時は従来通り reply_text のみ
+        result = await cog._generate_voice_reply(
+            {**base, "text": "こんにちは", "muse_result": None})
+        self.assertEqual(result, {"reply_text": "JSONじゃない返答",
+                                  "muse_task": None})
+
+
+class VoiceSayTests(unittest.IsolatedAsyncioTestCase):
+    """/voice/say: セッション一致・不一致・認証・再生直列化。"""
+
+    def setUp(self):
+        self.played = []
+        self.session_id = "session-1"
+
+        async def play(item, filename, data):
+            self.played.append((item["job_id"], item["session_id"],
+                                filename, data))
+            return True
+
+        self.service = VoiceService(
+            VoiceQueue(), play, AsyncMock(),
+            lambda: self.session_id, AsyncMock(return_value="はい。"))
+
+    async def test_say_plays_for_current_session(self):
+        status, payload = await self.service.say(
+            "session-1", "reply.wav", b"audio")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["playing"])
+        await asyncio.gather(*self.service._play_tasks)
+        self.assertEqual(len(self.played), 1)
+        self.assertEqual(self.played[0][1:], ("session-1", "reply.wav",
+                                               b"audio"))
+
+    async def test_say_discarded_for_other_or_no_session(self):
+        status, payload = await self.service.say(
+            "session-2", "reply.wav", b"audio")
+        self.assertEqual(status, 409)
+        self.assertTrue(payload["discarded"])
+        self.session_id = None  # セッション終了後
+        status, payload = await self.service.say(
+            "session-1", "reply.wav", b"audio")
+        self.assertEqual(status, 409)
+        self.assertTrue(payload["discarded"])
+        await asyncio.gather(*self.service._play_tasks)
+        self.assertEqual(self.played, [])
+
+    async def test_say_validates_input(self):
+        self.assertEqual(
+            (await self.service.say("", "reply.wav", b"a"))[0], 400)
+        self.assertEqual(
+            (await self.service.say("session-1", "reply.txt", b"a"))[0], 400)
+        self.assertEqual(
+            (await self.service.say("session-1", "reply.wav", b""))[0], 400)
+
+    async def test_say_handler_auth_and_session(self):
+        bot = SimpleNamespace(config={"TTS_KEY": "tts-secret"})
+        cog = RelayBridge(bot)
+        cog.voice_service = self.service
+        cog._read_voice_multipart = AsyncMock(
+            return_value=({"session_id": "session-1"}, "reply.wav", b"audio"))
+        # 認証なしは401（multipartも読まない）
+        request = SimpleNamespace(headers={})
+        self.assertEqual((await cog._handle_voice_say(request)).status, 401)
+        # VOICE_KEY未設定時はTTS_KEYを X-Tts-Key / X-Voice-Key どちらでも受理
+        for header in ("X-Tts-Key", "X-Voice-Key"):
+            request = SimpleNamespace(headers={header: "tts-secret"})
+            self.assertEqual(
+                (await cog._handle_voice_say(request)).status, 200)
+        await asyncio.gather(*self.service._play_tasks)
+        self.assertEqual(len(self.played), 2)
+        # セッション不一致は破棄して409
+        cog._read_voice_multipart = AsyncMock(
+            return_value=({"session_id": "session-2"}, "reply.wav", b"audio"))
+        request = SimpleNamespace(headers={"X-Tts-Key": "tts-secret"})
+        response = await cog._handle_voice_say(request)
+        self.assertEqual(response.status, 409)
+        self.assertTrue(json.loads(response.text)["discarded"])
+
+    async def test_playback_is_serialized_across_reply_and_say(self):
+        """通常返答の再生中は再返答（say）が順番待ちし、重ならない。"""
+        events = []
+        gate = asyncio.Event()
+
+        async def play(item, filename, data):
+            events.append(("start", item["job_id"]))
+            if item["job_id"] == "job-1":
+                await gate.wait()
+            events.append(("end", item["job_id"]))
+            return True
+
+        service = VoiceService(
+            VoiceQueue(), play, AsyncMock(), lambda: "session-1",
+            AsyncMock(return_value="はい。"))
+        await service.enqueue_job(make_job(), b"wav")
+        await service.fetch_queue(5)
+        status, _ = await service.deliver_audio("job-1", "reply.wav", b"a")
+        self.assertEqual(status, 200)
+        await asyncio.sleep(0)  # 通常返答の再生開始を待つ
+        status, payload = await service.say("session-1", "say1.wav", b"b")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["queued"])
+        status, _ = await service.say("session-1", "say2.wav", b"c")
+        self.assertEqual(status, 200)
+        await asyncio.sleep(0.05)
+        # 再生中は次が始まっていない（割り込まない）
+        self.assertEqual(events, [("start", "job-1")])
+        gate.set()
+        await asyncio.gather(*service._play_tasks)
+        kinds = [kind for kind, _ in events]
+        self.assertEqual(kinds, ["start", "end"] * 3)
+        self.assertEqual(events[0][1], "job-1")
+        self.assertEqual(events[1][1], "job-1")
+        # say同士も投入順に再生される
+        say_ids = [job for kind, job in events if kind == "start"][1:]
+        self.assertEqual(len(set(say_ids)), 2)
+
+    async def test_queued_say_discarded_if_session_ends_while_waiting(self):
+        gate = asyncio.Event()
+        played = []
+
+        async def play(item, filename, data):
+            played.append(item["job_id"])
+            await gate.wait()
+            return True
+
+        service = VoiceService(
+            VoiceQueue(), play, AsyncMock(), lambda: self.session_id,
+            AsyncMock(return_value="はい。"))
+        await service.say("session-1", "say1.wav", b"a")
+        await asyncio.sleep(0)
+        await service.say("session-1", "say2.wav", b"b")
+        self.session_id = None  # 順番待ち中にセッション終了
+        gate.set()
+        await asyncio.gather(*service._play_tasks)
+        self.assertEqual(len(played), 1)  # 2件目は再生されず破棄
 
 
 class PlaybackPauseTests(unittest.IsolatedAsyncioTestCase):
