@@ -481,7 +481,7 @@ class VoiceChat(commands.Cog):
         if callable(get_cog):
             relay = get_cog("RelayBridge")
         if relay is None or not getattr(relay, "voice_enabled", False):
-            LOGGER.warning("VOICE_KEY未設定のため発話を処理できません")
+            LOGGER.warning("VC通話の認証キー（VOICE_KEY / TTS_KEY）未設定のため発話を処理できません")
             return
         now = datetime.now(JST)
         job_id = str(uuid.uuid4())
