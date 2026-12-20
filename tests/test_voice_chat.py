@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import time
@@ -81,6 +82,15 @@ class SegmenterTests(unittest.TestCase):
         # 短すぎる発話は破棄
         segmenter.feed("7", "話者", pcm_chunk(0.1), now=3.0)
         self.assertIsNone(segmenter.tick(now=4.0))
+
+    def test_silence_gap_inside_utterance_is_kept(self):
+        segmenter = UtteranceSegmenter()
+        segmenter.feed("7", "話者", pcm_chunk(0.3), now=0.0)
+        segmenter.feed("7", "話者", pcm_chunk(0.3, 0), now=0.3)
+        segmenter.feed("7", "話者", pcm_chunk(0.3), now=0.6)
+        utterance = segmenter.tick(now=1.5)
+        self.assertIsNotNone(utterance)
+        self.assertAlmostEqual(utterance.duration, 0.9, places=2)
 
     def test_wav_conversion_is_16k_mono(self):
         wav_bytes = pcm48_stereo_to_wav16k(pcm_chunk(1.0))
@@ -182,6 +192,8 @@ class VoiceServiceTests(unittest.IsolatedAsyncioTestCase):
         status, _ = await self.service.deliver_audio(
             "job-1", "reply.wav", b"audio")
         self.assertEqual(status, 200)
+        # 再生はバックグラウンド。完了を待ってから状態を確認する
+        await asyncio.gather(*self.service._play_tasks)
         self.assertEqual(self.played[0][0], "job-1")
         self.assertEqual((await self.queue.get("job-1"))["state"], "done")
         # 二重の音声返却は受理しない
@@ -357,10 +369,19 @@ class PcmPlaybackTests(unittest.TestCase):
         pcm = pcm_chunk(0.1)
         self.assertEqual(extract_pcm48_stereo(pcm), pcm)
 
+    def test_extract_converts_24k_mono_to_48k_stereo(self):
+        mono = array("h", [100, -200, 300]).tobytes()
+        out = array("h")
+        out.frombytes(extract_pcm48_stereo(
+            self._wav(rate=24000, channels=1, pcm=mono)))
+        self.assertEqual(list(out),
+                         [100, 100, 100, 100, -200, -200, -200, -200,
+                          300, 300, 300, 300])
+
     def test_extract_rejects_wrong_format_wav(self):
         with self.assertRaises(ValueError):
-            extract_pcm48_stereo(self._wav(rate=24000, channels=1,
-                                           pcm=b"\x00\x00" * 2400))
+            extract_pcm48_stereo(self._wav(rate=16000, channels=1,
+                                           pcm=b"\x00\x00" * 1600))
 
     def test_source_reads_20ms_frames_and_pads_tail(self):
         source = PcmAudioSource(pcm_chunk(0.05))  # 9600バイト
