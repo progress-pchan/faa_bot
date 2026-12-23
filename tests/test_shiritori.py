@@ -1639,5 +1639,73 @@ class DailyAffinityTests(unittest.IsolatedAsyncioTestCase):
         await self._await_watch_tasks()
 
 
+
+class BunriCommandTests(unittest.IsolatedAsyncioTestCase):
+    """/shiritori bunri で文系／理系を選択・変更できる。"""
+
+    def setUp(self):
+        self.tmp = Path(__file__).resolve().parent / "tmp_shiritori_test7"
+        self.tmp.mkdir(exist_ok=True)
+        store = ShiritoriStore(self.tmp / "state.json",
+                               self.tmp / "state_backup.json")
+        self.cog = Shiritori(fake_bot(), store=store)
+
+    def tearDown(self):
+        for p in self.tmp.iterdir():
+            p.unlink()
+        self.tmp.rmdir()
+
+    async def _call(self, interaction, field=None):
+        choice = (None if field is None
+                  else SimpleNamespace(name=field, value=field))
+        await self.cog.shiritori_bunri.callback(
+            self.cog, interaction, field=choice)
+
+    async def test_register_unregistered_user(self):
+        interaction = fake_interaction()
+        await self._call(interaction, field="理系")
+        self.assertEqual(self.cog.store.field_of_user(99), "理系")
+        self.assertFalse(self.cog.store.needs_survey(99))
+        args, kwargs = interaction.response.send_message.await_args
+        self.assertIn("理系で登録しました", args[0])
+        self.assertTrue(kwargs.get("ephemeral"))
+
+    async def test_change_field(self):
+        self.cog.store.set_field(99, "文系")
+        interaction = fake_interaction()
+        await self._call(interaction, field="理系")
+        self.assertEqual(self.cog.store.field_of_user(99), "理系")
+        args, kwargs = interaction.response.send_message.await_args
+        self.assertIn("文系から理系に変更しました", args[0])
+        self.assertTrue(kwargs.get("ephemeral"))
+
+    async def test_same_field_keeps_registration(self):
+        self.cog.store.set_field(99, "文系")
+        interaction = fake_interaction()
+        await self._call(interaction, field="文系")
+        args, _ = interaction.response.send_message.await_args
+        self.assertIn("文系のままです", args[0])
+
+    async def test_no_field_shows_current(self):
+        interaction = fake_interaction()
+        await self._call(interaction)
+        args, kwargs = interaction.response.send_message.await_args
+        self.assertIn("まだ未登録です", args[0])
+        self.assertTrue(kwargs.get("ephemeral"))
+        self.cog.store.set_field(99, "文系")
+        interaction = fake_interaction()
+        await self._call(interaction)
+        args, _ = interaction.response.send_message.await_args
+        self.assertIn("現在の登録は文系です", args[0])
+
+    async def test_registered_field_reflects_in_daily_summary(self):
+        interaction = fake_interaction()
+        await self._call(interaction, field="文系")
+        when = datetime.fromisoformat("2026-12-10T12:00:00+09:00")
+        self.cog.store.record_word("さんすう", "算数", "数学", 99, now=when)
+        summary = self.cog.store.daily_summary("2026-12-10")
+        self.assertEqual(summary["99"]["field"], "文系")
+
+
 if __name__ == "__main__":
     unittest.main()
