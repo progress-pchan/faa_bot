@@ -2096,18 +2096,24 @@ class RelayBridge(commands.Cog):
         })
 
     async def enqueue_task(self, anchor_message: discord.Message, kind: str,
-                           content: str, author: str = "") -> bool:
+                           content: str, author: str = "",
+                           payload: dict | None = None,
+                           author_id: str = "") -> bool:
         """Bot発のタスク（ランキング決勝判定など）をリレーキューへ保存する。
 
         連携先Claudeの返信は anchor_message へのリプライとして投稿される。
+        payload を渡すとキュー項目の payload として連携先へそのまま渡る
+        （しりとりオールインの生成・採点依頼など、構造化データが要る
+        タスク用）。author_id は依頼したユーザーがいる場合に渡す。
         """
         guild = anchor_message.guild
         return await self.queue.enqueue({
             "event_id": str(anchor_message.id),
             "kind": kind,
+            "payload": payload or {},
             "guild_id": str(guild.id) if guild else "",
             "channel_id": str(anchor_message.channel.id),
-            "author_id": "",
+            "author_id": str(author_id or ""),
             "author": author,
             "content": content,
             "created_at": datetime.now(JST).isoformat(),
