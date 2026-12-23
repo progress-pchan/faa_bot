@@ -26,6 +26,7 @@
   ひらがなに直すだけ、科目判定は連携先Claudeがリレー経由で行う。
   Botの用語に好感度の減点はない（Botに好感度はない）。
 - 初回回答時にDMでボタン付きアンケート（文系／理系）を送る。
+  /shiritori bunri でも文系／理系を選択・変更できる（省略時は現在の登録を表示）。
 - 重複チェックはJSONに保存し、バックアップにも保存する。
 - 毎日の好感度判定（21時・知人のMuse）はBotが自動で送る。
   毎日21:00 JSTにその日の daily_summary() をリレーで送る
@@ -1394,6 +1395,36 @@ class Shiritori(commands.Cog):
         }
         await interaction.response.send_message(
             messages.get(status, "送信に失敗しました。"), ephemeral=True)
+
+    @shiritori.command(name="bunri",
+                       description="しりとりの文系／理系を選択・変更する")
+    @app_commands.describe(field="文系か理系か（省略すると現在の登録を表示）")
+    @app_commands.choices(field=[
+        app_commands.Choice(name="文系", value="文系"),
+        app_commands.Choice(name="理系", value="理系"),
+    ])
+    async def shiritori_bunri(self, interaction: discord.Interaction,
+                              field: app_commands.Choice[str] | None = None):
+        current = self.store.field_of_user(interaction.user.id)
+        if field is None:
+            if current:
+                text = (f"現在の登録は{current}です。\n"
+                        "変更するには /shiritori bunri で文系／理系を選んでください。")
+            else:
+                text = ("文系／理系はまだ未登録です。\n"
+                        "/shiritori bunri で文系／理系を選んでください。")
+            await interaction.response.send_message(text, ephemeral=True)
+            return
+        self.store.set_field(interaction.user.id, field.value)
+        opposite = "理系" if field.value == "文系" else "文系"
+        if current == field.value:
+            text = f"登録は{field.value}のままです。"
+        elif current:
+            text = f"登録を{current}から{field.value}に変更しました。"
+        else:
+            text = f"{field.value}で登録しました。"
+        text += f"\n{field.value}の人は{opposite}科目の用語を出してください。"
+        await interaction.response.send_message(text, ephemeral=True)
 
     # ---------- 回答の受付 ----------
 
