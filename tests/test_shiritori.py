@@ -13,20 +13,31 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cogs import shiritori as shiritori_mod
-from cogs.shiritori import (BOT_DECIDE_KIND, DAILY_ANCHOR_TEXT, DAILY_KIND,
+from cogs.shiritori import (ALLIN_ANSWER_KIND, ALLIN_KIND,
+                            BOT_DECIDE_KIND, DAILY_ANCHOR_TEXT, DAILY_KIND,
                             JUDGE_KIND,
                             Shiritori, ShiritoriStore,
+                            allin_delta, allin_expiry_penalty,
+                            allin_max_minus, allin_max_plus,
+                            build_allin_answer_payload,
+                            build_allin_answer_task_content,
+                            build_allin_payload, build_allin_task_content,
                             build_bot_decide_task_content,
                             build_daily_affinity_task_content,
                             build_judge_task_content,
                             build_reading_prompt, dictionary_reading,
+                            charge_for_difficulty,
                             effective_last_kana, english_reading,
-                            expected_start, field_of, format_duplicate,
+                            expected_start, field_of, format_allin_expired,
+                            format_allin_judged, format_allin_refund,
+                            format_allin_result, format_allin_start,
+                            format_duplicate,
                             format_judged, format_judged_with_meaning,
                             format_judging, format_mismatch, format_ng,
                             format_no_reading, format_not_kana, is_bot_output,
                             is_doubt_or_challenge, is_kana_only, kata_to_hira,
-                            normalize_term,
+                            normalize_term, parse_allin_answer_reply,
+                            parse_allin_reply, parse_allin_request,
                             parse_bot_turn_reply, parse_judge_reply,
                             parse_reading_response)
 
@@ -229,7 +240,8 @@ class JudgeTaskTests(unittest.TestCase):
         r = parse_judge_reply(
             '{"verdict": "ok", "subject": "数学", "meaning": "数の計算"}')
         self.assertEqual(r, {"verdict": "ok", "subject": "数学",
-                             "meaning": "数の計算"})
+                             "meaning": "数の計算",
+                             "difficulty": "standard"})
 
     def test_parse_reply_ok_without_meaning(self):
         r = parse_judge_reply('{"verdict": "ok", "subject": "数学"}')
@@ -1131,7 +1143,8 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
                     "# 次は「う」から\n"
-                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する")
+                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する\n"
+                    "-# チャージ：10")
         placeholder.add_reaction.assert_awaited_once_with("✅")
         raw.delete.assert_awaited_once()
         # 仮記録の科目が補完される
@@ -1167,7 +1180,8 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
                     "# 次は「う」から\n"
-                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する")
+                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する\n"
+                    "-# チャージ：10")
         placeholder.add_reaction.assert_awaited_once_with("✅")
         # 生投稿の読み取り・削除は行われない
         msg.channel.fetch_message.assert_not_awaited()
@@ -1705,6 +1719,457 @@ class BunriCommandTests(unittest.IsolatedAsyncioTestCase):
         self.cog.store.record_word("さんすう", "算数", "数学", 99, now=when)
         summary = self.cog.store.daily_summary("2026-12-10")
         self.assertEqual(summary["99"]["field"], "文系")
+
+
+
+class AllinParseTests(unittest.TestCase):
+    """オールイン発動の検知と科目の略称・表記ゆれ。"""
+
+    def test_subject_aliases(self):
+        cases = {
+            "オールイン 数学": "数学", "オールイン数": "数学",
+            "数でオールベット": "数学", "オールイン 物": "物理",
+            "オールベット化学": "化学", "化でオールイン": "化学",
+            "オールイン 生": "生物", "オールイン 地学": "地学",
+            "オールイン 地理": "地理", "オールイン 国": "国語",
+            "英でオールイン": "英語", "オールイン 日史": "日本史",
+            "オールイン世界史": "世界史", "世史でオールベット": "世界史",
+            "オールイン 公民": "公民", "オールイン 政経": "公民",
+        }
+        for text, subject in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(parse_allin_request(text),
+                                 {"subject": subject, "ambiguous": False})
+
+    def test_subject_unspecified_or_ambiguous(self):
+        self.assertEqual(parse_allin_request("オールイン"),
+                         {"subject": None, "ambiguous": False})
+        # 「地」だけでは地学／地理のどちらか特定できない
+        self.assertEqual(parse_allin_request("オールイン 地"),
+                         {"subject": None, "ambiguous": True})
+        self.assertEqual(parse_allin_request("オールイン 数学と物理"),
+                         {"subject": None, "ambiguous": True})
+
+    def test_not_allin_post(self):
+        self.assertIsNone(parse_allin_request("さんすう"))
+        self.assertIsNone(parse_allin_request("数学"))
+        # 長い説明文の中の言及では発動しない
+        self.assertIsNone(parse_allin_request(
+            "オールインはチャージを全て賭けて数学の代打用語に挑む"
+            "仕組みらしいけど、みんなはどう思う？自分は面白いと思う"))
+
+
+class AllinChargeTests(unittest.TestCase):
+    def test_charge_by_difficulty(self):
+        self.assertEqual(charge_for_difficulty("basic"), 5)
+        self.assertEqual(charge_for_difficulty("standard"), 10)
+        self.assertEqual(charge_for_difficulty("hard"), 20)
+        self.assertEqual(charge_for_difficulty("基礎"), 5)
+        self.assertEqual(charge_for_difficulty("難問"), 20)
+        # difficulty が無い旧判定・知らない値は標準扱い
+        self.assertEqual(charge_for_difficulty(None), 10)
+        self.assertEqual(charge_for_difficulty(""), 10)
+        self.assertEqual(charge_for_difficulty("unknown"), 10)
+
+    def test_parse_judge_reply_difficulty(self):
+        r = parse_judge_reply(
+            '{"verdict": "ok", "subject": "数学", "difficulty": "hard"}')
+        self.assertEqual(r["difficulty"], "hard")
+        r = parse_judge_reply('{"verdict": "ok", "subject": "数学"}')
+        self.assertEqual(r["difficulty"], "standard")
+
+    def test_delta_from_score(self):
+        self.assertEqual(allin_delta(35, {"score": 2.0}), 70)
+        self.assertEqual(allin_delta(35, {"score": -1.5}), -53)  # 四捨五入
+        self.assertEqual(allin_delta(10, {"score": 0.5}), 5)
+        self.assertEqual(allin_delta(10, {"score": 0}), 0)
+        # 範囲外の score は切り取る
+        self.assertEqual(allin_delta(10, {"score": 99}), 20)
+        self.assertEqual(allin_delta(10, {"score": -99}), -15)
+
+    def test_delta_from_delta(self):
+        self.assertEqual(allin_delta(35, {"delta": 12}), 12)
+        self.assertEqual(allin_delta(35, {"delta": 999}), 70)
+        self.assertEqual(allin_delta(35, {"delta": -999}), -53)
+        # score があればそちらを優先する
+        self.assertEqual(allin_delta(10, {"score": 1.0, "delta": -5}), 10)
+        self.assertIsNone(allin_delta(10, {"comment": "だけ"}))
+        self.assertIsNone(allin_delta(10, {}))
+
+    def test_max_and_expiry(self):
+        self.assertEqual(allin_max_plus(35), 70)
+        self.assertEqual(allin_max_minus(35), 53)
+        self.assertEqual(allin_expiry_penalty(35), 18)
+        self.assertEqual(allin_expiry_penalty(10), 5)
+
+
+class AllinFormatTests(unittest.TestCase):
+    def test_start(self):
+        self.assertEqual(format_allin_start(42, 35, "数学"),
+                         "# ALL IN\n<@42> がチャージ35を全て賭けた！\n科目：数学")
+
+    def test_judged_hides_meaning(self):
+        text = format_allin_judged("渦", "数学", "ず", "渦とは何か説明せよ", 35)
+        self.assertEqual(
+            text, "## 渦\n科目：数学\n意味：？？？\n次は「ず」から\n"
+                  "-# オールイン問題：渦とは何か説明せよ"
+                  "（30分以内にリプライで回答）\n"
+                  "-# 正解で最大+70、不正解で最大-53")
+        self.assertNotIn("ダウト", text)
+
+    def test_result(self):
+        self.assertEqual(
+            format_allin_result(42, 70, "回転する流れ", "完璧"),
+            "# ALL IN SUCCEEDED\n<@42> 正解！好感度+70\n"
+            "意味：回転する流れ\n完璧")
+        self.assertEqual(
+            format_allin_result(42, -53, "回転する流れ"),
+            "# ALL IN FAILED\n<@42> 不正解…好感度-53\n意味：回転する流れ")
+        self.assertIn("好感度±0", format_allin_result(42, 0, "意味"))
+
+    def test_expired_and_refund(self):
+        self.assertEqual(
+            format_allin_expired(42, 18, "回転する流れ"),
+            "# ALL IN FAILED\n<@42> 時間切れ…好感度-18\n意味：回転する流れ")
+        self.assertIn("チャージ35を返還しました",
+                      format_allin_refund(42, 35, "不成立です。"))
+
+    def test_judged_with_charge(self):
+        text = format_judged_with_meaning(
+            "算数", "数学", "数の計算", "う", charge=25)
+        self.assertTrue(text.endswith("-# チャージ：25"))
+
+
+class AllinRelayFormatTests(unittest.TestCase):
+    def test_payload_and_content(self):
+        payload = build_allin_payload(42, "数学", "う", 35, "文系",
+                                      ["さんすう"])
+        self.assertEqual(payload["user_id"], "42")
+        self.assertEqual(payload["start_kana"], "う")
+        self.assertEqual(payload["charge"], 35)
+        content = build_allin_task_content(payload)
+        self.assertIn("数学", content)
+        self.assertIn("POST /relay/result", content)
+        self.assertIn('"term"', content)
+        self.assertIn('"question"', content)
+        self.assertIn("さんすう", content)
+
+    def test_parse_reply(self):
+        r = parse_allin_reply(
+            '{"term": "渦", "reading": "うず", "subject": "数学", '
+            '"meaning": "回転する流れ", "question": "渦を説明せよ"}')
+        self.assertEqual(r["term"], "渦")
+        self.assertEqual(r["reading"], "うず")
+        self.assertEqual(parse_allin_reply('{"term": "渦"}'), {})
+        self.assertEqual(parse_allin_reply("渦"), {})
+
+    def test_answer_payload_and_parse(self):
+        state = {"user_id": "42", "subject": "数学", "term": "渦",
+                 "reading": "うず", "meaning": "回転する流れ",
+                 "question": "渦を説明せよ", "charge": 35}
+        payload = build_allin_answer_payload(state, "回る流れ")
+        self.assertEqual(payload["max_plus"], 70)
+        self.assertEqual(payload["max_minus"], 53)
+        content = build_allin_answer_task_content(payload)
+        self.assertIn("回る流れ", content)
+        self.assertIn('"score"', content)
+        self.assertEqual(parse_allin_answer_reply(
+            '{"score": 1.8, "comment": "よい"}'),
+            {"score": 1.8, "comment": "よい"})
+        self.assertEqual(parse_allin_answer_reply('{"comment": "だけ"}'), {})
+
+
+class AllinStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(__file__).resolve().parent / "tmp_shiritori_test8"
+        self.tmp.mkdir(exist_ok=True)
+        self.store = ShiritoriStore(self.tmp / "state.json",
+                                    self.tmp / "state_backup.json")
+
+    def tearDown(self):
+        for p in self.tmp.iterdir():
+            p.unlink()
+        self.tmp.rmdir()
+
+    def test_charge_add_and_spend(self):
+        self.assertEqual(self.store.charge_of(42), 0)
+        self.assertEqual(self.store.add_charge(42, 10), 10)
+        self.assertEqual(self.store.add_charge(42, 20), 30)
+        self.assertEqual(self.store.spend_all_charge(42), 30)
+        self.assertEqual(self.store.charge_of(42), 0)
+
+    def test_set_field_keeps_charge(self):
+        self.store.add_charge(42, 15)
+        self.store.set_field(42, "文系")
+        self.assertEqual(self.store.charge_of(42), 15)
+        self.assertEqual(self.store.field_of_user(42), "文系")
+
+    def test_allin_state_persists(self):
+        state = {"user_id": "42", "subject": "数学", "charge": 35,
+                 "stage": "waiting_answer"}
+        self.store.set_allin_state(state)
+        reloaded = ShiritoriStore(self.tmp / "state.json",
+                                  self.tmp / "state_backup.json")
+        self.assertEqual(reloaded.allin_state()["charge"], 35)
+        reloaded.set_allin_state(None)
+        self.assertIsNone(reloaded.allin_state())
+
+
+class AllinFlowTests(unittest.IsolatedAsyncioTestCase):
+    """発動→代打判定文→回答→採点の通しと境界ケース。"""
+
+    def setUp(self):
+        self.tmp = Path(__file__).resolve().parent / "tmp_shiritori_test9"
+        self.tmp.mkdir(exist_ok=True)
+        store = ShiritoriStore(self.tmp / "state.json",
+                               self.tmp / "state_backup.json")
+        self.bot = fake_bot()
+        self.relay = fake_relay()
+        self.affinity = SimpleNamespace(
+            adjust_by_relay=unittest.mock.Mock(return_value=(0, 0)))
+        self.bot.get_cog = lambda name: (
+            self.relay if name == "RelayBridge"
+            else self.affinity if name == "Affinity" else None)
+        self.cog = Shiritori(self.bot, store=store)
+        self._patch_poll = unittest.mock.patch.object(
+            shiritori_mod, "ALLIN_POLL_SECONDS", 0.01)
+        self._patch_poll.start()
+        self.queue_items = {}
+
+        async def queue_get(event_id):
+            return self.queue_items.get(str(event_id))
+        self.relay.queue.get = queue_get
+        self.sent = []
+
+        async def channel_send(text, **kwargs):
+            anchor = SimpleNamespace(
+                id=900 + len(self.sent), content=text,
+                delete=AsyncMock(return_value=None),
+                add_reaction=AsyncMock(return_value=None))
+            self.sent.append(anchor)
+            return anchor
+        self.channel_send = channel_send
+
+    async def asyncTearDown(self):
+        for task in self.cog._allin_tasks:
+            task.cancel()
+        await asyncio.gather(*self.cog._allin_tasks,
+                             return_exceptions=True)
+        self._patch_poll.stop()
+        for p in self.tmp.iterdir():
+            p.unlink()
+        self.tmp.rmdir()
+
+    def _trigger_message(self, text="オールイン 数", author_id=42):
+        msg = fake_message(text, author_id=author_id)
+        msg.id = 100
+        msg.channel.send = self.channel_send
+        return msg
+
+    async def _start_allin(self, charge=35):
+        self.cog.store.set_field(42, "文系")
+        self.cog.store.add_charge(42, charge)
+        self.cog.store.data["last_term"] = "さんすう"  # 次は「う」から
+        msg = self._trigger_message()
+        await self.cog.on_message(msg)
+        return msg
+
+    def _generation_result(self, **overrides):
+        result = {"term": "渦", "reading": "うず", "subject": "数学",
+                  "meaning": "回転する流れ", "question": "渦とは何か説明せよ"}
+        result.update(overrides)
+        return {"state": "done", "silent": False, "result": result}
+
+    async def _await_generation(self):
+        await self.cog._allin_tasks[0]
+
+    async def test_full_flow_success(self):
+        await self._start_allin()
+        # チャージ全消費、生成依頼は shiritori_allin + payload
+        self.assertEqual(self.cog.store.charge_of(42), 0)
+        args, kwargs = self.relay.enqueue_task.await_args
+        self.assertEqual(args[1], ALLIN_KIND)
+        self.assertEqual(kwargs["payload"]["subject"], "数学")
+        self.assertEqual(kwargs["payload"]["start_kana"], "う")
+        self.assertEqual(kwargs["payload"]["charge"], 35)
+        self.assertEqual(kwargs["payload"]["field"], "文系")
+        self.assertEqual(self.sent[0].content,
+                         "# ALL IN\n<@42> がチャージ35を全て賭けた！\n科目：数学")
+        self.queue_items[str(self.sent[0].id)] = self._generation_result()
+        await self._await_generation()
+        judged = self.sent[1]
+        self.assertIn("## 渦", judged.content)
+        self.assertIn("意味：？？？", judged.content)
+        self.assertIn("次は「ず」から", judged.content)
+        self.assertIn("正解で最大+70、不正解で最大-53", judged.content)
+        self.assertTrue(self.cog.store.is_duplicate("うず"))
+        self.assertEqual(self.cog.store.data["last_term"], "うず")
+        # 代打用語は21時の好感度判定に入れない
+        self.assertEqual(self.cog.store.daily_summary(), {})
+        state = self.cog.store.allin_state()
+        self.assertEqual(state["stage"], "waiting_answer")
+
+        # 他人の回答と本人のダウトは無効
+        other = fake_message("回る流れ", author_id=43)
+        other.id = 1001
+        other.reference = SimpleNamespace(message_id=judged.id)
+        other.channel.send = self.channel_send
+        await self.cog.on_message(other)
+        doubt = fake_message("ダウト", author_id=42)
+        doubt.id = 1002
+        doubt.reference = SimpleNamespace(message_id=judged.id)
+        doubt.channel.send = self.channel_send
+        await self.cog.on_message(doubt)
+        self.assertEqual(self.cog.store.allin_state()["stage"],
+                         "waiting_answer")
+        self.assertEqual(self.relay.enqueue_task.await_count, 1)
+
+        # 本人の回答で採点依頼（shiritori_allin_answer）
+        answer = fake_message("回転する流れのこと", author_id=42)
+        answer.id = 1003
+        answer.reference = SimpleNamespace(message_id=judged.id)
+        answer.channel.send = self.channel_send
+        answer.created_at = datetime.now(JST)
+        await self.cog.on_message(answer)
+        args, kwargs = self.relay.enqueue_task.await_args
+        self.assertEqual(args[1], ALLIN_ANSWER_KIND)
+        self.assertEqual(kwargs["payload"]["answer"], "回転する流れのこと")
+        self.assertEqual(kwargs["payload"]["charge"], 35)
+        self.queue_items["1003"] = {
+            "state": "done", "silent": False,
+            "result": {"score": 2.0, "comment": "完璧"}}
+        await self.cog._allin_tasks[-1]
+        self.affinity.adjust_by_relay.assert_called_once()
+        self.assertEqual(
+            self.affinity.adjust_by_relay.call_args.args[1], 70)
+        self.assertIn("# ALL IN SUCCEEDED", self.sent[-1].content)
+        self.assertIn("好感度+70", self.sent[-1].content)
+        self.assertIn("意味：回転する流れ", self.sent[-1].content)
+        self.assertIsNone(self.cog.store.allin_state())
+
+    async def test_full_flow_failure(self):
+        await self._start_allin(charge=10)
+        self.queue_items[str(self.sent[0].id)] = self._generation_result()
+        await self._await_generation()
+        judged = self.sent[1]
+        answer = fake_message("分からない", author_id=42)
+        answer.id = 1003
+        answer.reference = SimpleNamespace(message_id=judged.id)
+        answer.channel.send = self.channel_send
+        answer.created_at = datetime.now(JST)
+        await self.cog.on_message(answer)
+        self.queue_items["1003"] = {
+            "state": "done", "silent": False,
+            "result": {"score": -1.5, "comment": "残念"}}
+        await self.cog._allin_tasks[-1]
+        self.assertEqual(
+            self.affinity.adjust_by_relay.call_args.args[1], -15)
+        self.assertIn("# ALL IN FAILED", self.sent[-1].content)
+        self.assertIn("好感度-15", self.sent[-1].content)
+
+    async def test_no_charge_and_no_subject(self):
+        msg = self._trigger_message()
+        await self.cog.on_message(msg)
+        self.assertIn("チャージがありません",
+                      msg.reply.await_args.args[0])
+        self.relay.enqueue_task.assert_not_awaited()
+        self.cog.store.add_charge(42, 10)
+        msg = self._trigger_message("オールイン")
+        await self.cog.on_message(msg)
+        self.assertIn("科目が特定できません", msg.reply.await_args.args[0])
+        self.assertEqual(self.cog.store.charge_of(42), 10)
+
+    async def test_second_trigger_while_active(self):
+        await self._start_allin()
+        self.cog.store.add_charge(43, 10)
+        msg = self._trigger_message("オールイン 物理", author_id=43)
+        await self.cog.on_message(msg)
+        self.assertIn("進行中です", msg.reply.await_args.args[0])
+        self.assertEqual(self.cog.store.charge_of(43), 10)
+
+    async def test_generation_retry_then_success(self):
+        await self._start_allin()
+        # 開始文字不一致は再依頼される
+        self.queue_items[str(self.sent[0].id)] = self._generation_result(
+            term="算数", reading="さんすう")
+        async def later_valid():
+            await asyncio.sleep(0.05)
+            for anchor in self.sent:
+                if str(anchor.id) not in self.queue_items:
+                    self.queue_items[str(anchor.id)] = \
+                        self._generation_result()
+        task = asyncio.create_task(later_valid())
+        await self._await_generation()
+        await task
+        self.assertEqual(self.relay.enqueue_task.await_count, 2)
+        self.assertIn("## 渦", self.sent[-1].content)
+        self.assertEqual(self.cog.store.allin_state()["stage"],
+                         "waiting_answer")
+
+    async def test_generation_silent_refunds(self):
+        await self._start_allin()
+        self.queue_items[str(self.sent[0].id)] = {
+            "state": "done", "silent": True}
+        await self._await_generation()
+        self.assertEqual(self.cog.store.charge_of(42), 35)
+        self.assertIsNone(self.cog.store.allin_state())
+        self.assertIn("返還しました", self.sent[-1].content)
+
+    async def test_generation_invalid_three_times_refunds(self):
+        await self._start_allin()
+        async def always_invalid():
+            for _ in range(50):
+                for anchor in list(self.sent):
+                    if str(anchor.id) not in self.queue_items:
+                        self.queue_items[str(anchor.id)] = \
+                            self._generation_result(
+                                term="算数", reading="さんすう")
+                await asyncio.sleep(0.01)
+        task = asyncio.create_task(always_invalid())
+        await self._await_generation()
+        task.cancel()
+        self.assertEqual(self.relay.enqueue_task.await_count, 3)
+        self.assertEqual(self.cog.store.charge_of(42), 35)
+        self.assertIsNone(self.cog.store.allin_state())
+
+    async def test_expiry_penalty(self):
+        await self._start_allin()
+        self.queue_items[str(self.sent[0].id)] = self._generation_result()
+        await self._await_generation()
+        state = self.cog.store.allin_state()
+        state["deadline"] = (datetime.now(JST)
+                             - timedelta(seconds=1)).isoformat()
+        self.cog.store.set_allin_state(state)
+        channel = SimpleNamespace(send=self.channel_send)
+        await self.cog._watch_allin_expiry(channel)
+        self.assertEqual(
+            self.affinity.adjust_by_relay.call_args.args[1], -18)
+        self.assertIn("時間切れ", self.sent[-1].content)
+        self.assertIsNone(self.cog.store.allin_state())
+
+    async def test_answer_silent_refunds(self):
+        await self._start_allin()
+        self.queue_items[str(self.sent[0].id)] = self._generation_result()
+        await self._await_generation()
+        judged = self.sent[1]
+        answer = fake_message("回る流れ", author_id=42)
+        answer.id = 1003
+        answer.reference = SimpleNamespace(message_id=judged.id)
+        answer.channel.send = self.channel_send
+        answer.created_at = datetime.now(JST)
+        await self.cog.on_message(answer)
+        self.queue_items["1003"] = {"state": "done", "silent": True}
+        await self.cog._allin_tasks[-1]
+        self.assertEqual(self.cog.store.charge_of(42), 35)
+        self.assertIn("返還しました", self.sent[-1].content)
+        self.affinity.adjust_by_relay.assert_not_called()
+
+    async def test_allin_post_is_not_judged_as_term(self):
+        # チャージ0でも用語判定には回らない（読み解決・仮記録なし）
+        msg = self._trigger_message("オールイン 数学")
+        await self.cog.on_message(msg)
+        self.assertEqual(self.cog.store.data["words"], {})
+        msg.add_reaction.assert_not_awaited()
 
 
 if __name__ == "__main__":
