@@ -1165,5 +1165,34 @@ class AdjustByRelayTests(unittest.TestCase):
         self.assertEqual(row["n"], 0)
 
 
+class EnqueueTaskTests(unittest.IsolatedAsyncioTestCase):
+    """Bot発タスクの payload / author_id がキュー項目へ渡る。"""
+
+    async def test_enqueue_task_with_payload(self):
+        bridge = RelayBridge.__new__(RelayBridge)
+        bridge.queue = SimpleNamespace(enqueue=AsyncMock(return_value=True))
+        anchor = SimpleNamespace(
+            id=555, guild=SimpleNamespace(id=100),
+            channel=SimpleNamespace(id=200))
+        ok = await bridge.enqueue_task(
+            anchor, "shiritori_allin", "依頼文", author="しりとり",
+            payload={"subject": "数学", "charge": 35}, author_id="42")
+        self.assertTrue(ok)
+        item = bridge.queue.enqueue.await_args.args[0]
+        self.assertEqual(item["kind"], "shiritori_allin")
+        self.assertEqual(item["payload"], {"subject": "数学", "charge": 35})
+        self.assertEqual(item["author_id"], "42")
+        self.assertEqual(item["event_id"], "555")
+
+    async def test_enqueue_task_without_payload_defaults(self):
+        bridge = RelayBridge.__new__(RelayBridge)
+        bridge.queue = SimpleNamespace(enqueue=AsyncMock(return_value=True))
+        anchor = SimpleNamespace(
+            id=556, guild=None, channel=SimpleNamespace(id=200))
+        await bridge.enqueue_task(anchor, "shiritori_judge", "依頼文")
+        item = bridge.queue.enqueue.await_args.args[0]
+        self.assertEqual(item["payload"], {})
+        self.assertEqual(item["author_id"], "")
+
 if __name__ == "__main__":
     unittest.main()
