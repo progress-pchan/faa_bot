@@ -104,6 +104,7 @@ class JudgeTests(unittest.TestCase):
     def test_field_of(self):
         self.assertEqual(field_of("数学"), "理系")
         self.assertEqual(field_of("地理"), "文系")
+        self.assertEqual(field_of("情報"), "理系")
         self.assertIsNone(field_of("不明な科目"))
 
 
@@ -1735,6 +1736,7 @@ class AllinParseTests(unittest.TestCase):
             "英でオールイン": "英語", "オールイン 日史": "日本史",
             "オールイン世界史": "世界史", "世史でオールベット": "世界史",
             "オールイン 公民": "公民", "オールイン 政経": "公民",
+            "オールイン 情報": "情報", "情報Iでオールベット": "情報",
         }
         for text, subject in cases.items():
             with self.subTest(text=text):
