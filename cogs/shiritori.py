@@ -889,6 +889,8 @@ def is_bot_output(text: str) -> bool:
     # 判定してしまう（追加メッセージ自体が回答判定になる）。
     if "判定に合格しました" in t:
         return True
+    if "ダウト受付 user:" in t or "チャレンジ受付 user:" in t:
+        return True
     if t.startswith(DAILY_ANCHOR_TEXT):
         return True
     # オールインの発動・結果・返還の投稿も Bot の出力。用語ではない。
@@ -938,6 +940,82 @@ def format_judged_with_meaning(kanji: str, subject: str, meaning: str,
     return "\n".join(lines)
 
 
+# Components V2 の折りたたみ（Collapsible, type 24。2026-12-17追加）は
+# discord.py 2.7.1 にクラスが無いため、生API payload で送る。
+IS_COMPONENTS_V2 = 1 << 15
+
+
+def judged_collapsible_payload(kanji: str, subject: str, meaning: str,
+                               next_kana: str, ended_with_n: bool = False,
+                               prev_kana: str = "",
+                               charge: int | None = None) -> dict:
+    """合格判定メッセージを Components V2 + 折りたたみで編集する payload。
+
+    外側: 合格の旨、次は「X」から、ダウトフッター、チャージ。
+    折りたたみの中: 「## 用語」（h2）、科目、意味。
+    既存メッセージの編集で IS_COMPONENTS_V2 を付けるときは、互換性の
+    無い content / embeds を空にリセットする必要がある（Discord公式）。
+    編集後は content が空になるため、判定文を読む連携先（ニックネーム・
+    「う」サービス・ホームページ更新・ダウト監視）は components 内の
+    Text Display を読む形に合わせてある。
+    """
+    field = field_of(subject) or ""
+    label = f"科目：{subject}" + (f"（{field}）" if field else "")
+    inner = [f"## {kanji}", label]
+    if meaning:
+        inner.append(f"意味：{meaning}")
+    outer = [f"# 次は「{next_kana}」から"]
+    if ended_with_n:
+        outer.insert(0, f"「ん」で終わるので、1つ前の「{prev_kana}」から続けます")
+    if meaning:
+        outer.append("-# 意味に嘘があれば下のメニューからダウト（返信でも可）")
+    if charge is not None:
+        outer.append(f"-# チャージ：{charge}")
+    return {
+        "content": None,
+        "embeds": [],
+        "flags": IS_COMPONENTS_V2,
+        "components": [
+            {"type": 10, "content": "✅判定に合格しました"},
+            {"type": 24, "items": [{
+                "label": kanji[:100],
+                "description": label[:100],
+                "expanded": False,
+                "components": [
+                    {"type": 10, "content": "\n".join(inner)},
+                ],
+            }]},
+            {"type": 10, "content": "\n".join(outer)},
+        ] + ([overflow_row("shiritori:doubt", "ダウト",
+                            "意味の意図的な嘘を告発する")] if meaning else []),
+    }
+
+
+def overflow_row(custom_id: str, label: str, description: str) -> dict:
+    """Overflow Menu（type 25）+ Menu Action Item（type 26）を
+    Action Row に入れた生payload。discord.py 2.7.1 にクラスが無い。"""
+    return {"type": 1, "components": [{
+        "type": 25,
+        "groups": [{"components": [{
+            "type": 26, "custom_id": custom_id, "label": label,
+            "description": description, "style": 1,
+        }]}],
+    }]}
+
+
+def ng_challenge_payload(reading: str, reason: str) -> dict:
+    """ng判定メッセージを Components V2 + チャレンジメニューで送る payload。"""
+    return {
+        "flags": IS_COMPONENTS_V2,
+        "components": [
+            {"type": 10, "content": format_ng(reading, reason)},
+            overflow_row("shiritori:challenge", "チャレンジ",
+                         "誤判定だと思う理由を入力する"),
+        ],
+        "allowed_mentions": {"parse": []},
+    }
+
+
 def format_judging(kanji: str, next_kana: str,
                    ended_with_n: bool = False, prev_kana: str = "") -> str:
     """判定中の目印メッセージ。判定結果と同じ形で、科目と意味だけ「判定中」。
@@ -962,7 +1040,7 @@ def format_ng(reading: str, reason: str) -> str:
     """
     reason = reason or "不適切な言葉です"
     return (f"❌ 「{reading}」\n理由：{reason}\n"
-            "-# このメッセージにチャレンジと返信して意図しない間違いを告発する")
+            "-# 誤判定だと思ったら下のメニューからチャレンジ（返信でも可）")
 
 
 def format_no_reading() -> str:
@@ -1348,6 +1426,34 @@ class FieldSurveyView(discord.ui.View):
         await self._answer(interaction, "理系")
 
 
+
+class ChallengeReasonModal(discord.ui.Modal, title="チャレンジ"):
+    """チャレンジ理由の入力モーダル。送信で構造化受付投稿を出し、
+    VM側ダウト監視が返信方式と同じ経路で再確認依頼にする。"""
+
+    reason = discord.ui.TextInput(
+        label="誤判定だと思う理由", style=discord.TextStyle.paragraph,
+        required=True, max_length=500)
+
+    def __init__(self, target: discord.Message):
+        super().__init__()
+        self.target = target
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            await interaction.channel.send(
+                f"-# チャレンジ受付 user:{interaction.user.id}\n"
+                f"理由：{self.reason.value}",
+                reference=self.target, mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                "チャレンジの受付に失敗しました", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "チャレンジを受け付けました", ephemeral=True)
+
+
 class Shiritori(commands.Cog):
     """分野限定しりとり。"""
 
@@ -1378,6 +1484,40 @@ class Shiritori(commands.Cog):
         # 同時回答の競合を防ぐロック。チェック→記録→目印までを
         # 1つの回答ずつ直列化する（読みの解決はロックの外）。
         self._answer_lock = asyncio.Lock()
+
+    # ---------- ダウト／チャレンジのオーバーフローメニュー ----------
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        """Overflow Menu の項目クリックを受ける。
+
+        ダウト: 対象メッセージへの返信として構造化受付投稿を出し、
+        VM側ダウト監視（shiritori_doubt.py）が返信方式と同じ経路で処理する。
+        チャレンジ: 理由入力モーダルを開く（送信時に同じく受付投稿）。
+        従来の「返信でダウト／チャレンジ」もそのまま使える。
+        """
+        if interaction.type != discord.InteractionType.component:
+            return
+        custom_id = (interaction.data or {}).get("custom_id")
+        if custom_id not in ("shiritori:doubt", "shiritori:challenge"):
+            return
+        if interaction.message is None or interaction.channel is None:
+            return
+        if custom_id == "shiritori:challenge":
+            await interaction.response.send_modal(
+                ChallengeReasonModal(interaction.message))
+            return
+        try:
+            await interaction.channel.send(
+                f"-# ダウト受付 user:{interaction.user.id}",
+                reference=interaction.message, mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                "ダウトの受付に失敗しました", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "ダウトを受け付けました", ephemeral=True)
 
     async def cog_load(self):
         self.session = aiohttp.ClientSession(
@@ -1718,13 +1858,30 @@ class Shiritori(commands.Cog):
                         charge = self.store.add_charge(
                             user_message.author.id,
                             charge_for_difficulty(judged.get("difficulty")))
+                    payload = judged_collapsible_payload(
+                        term, subject, judged.get("meaning", ""),
+                        next_kana, ended_with_n=ended_with_n,
+                        prev_kana=prev_kana, charge=charge)
                     try:
-                        await placeholder.edit(content=format_judged_with_meaning(
-                            term, subject, judged.get("meaning", ""),
-                            next_kana, ended_with_n=ended_with_n,
-                            prev_kana=prev_kana, charge=charge))
+                        # Collapsible は discord.py 2.7.1 に無いため生APIで編集
+                        await self.bot.http.request(
+                            discord.http.Route(
+                                "PATCH",
+                                "/channels/{channel_id}/messages/{message_id}",
+                                channel_id=placeholder.channel.id,
+                                message_id=placeholder.id),
+                            json=payload)
                     except discord.HTTPException:
-                        pass
+                        # 折りたたみ編集に失敗したら従来文面で出す
+                        LOGGER.exception("しりとり判定文の折りたたみ編集に失敗")
+                        try:
+                            await placeholder.edit(
+                                content=format_judged_with_meaning(
+                                    term, subject, judged.get("meaning", ""),
+                                    next_kana, ended_with_n=ended_with_n,
+                                    prev_kana=prev_kana, charge=charge))
+                        except discord.HTTPException:
+                            pass
                     if not by_bot:
                         try:
                             await channel.send(
@@ -1741,11 +1898,22 @@ class Shiritori(commands.Cog):
                             user_message.author.id, reading, reason)
                     await self._delete_quietly(placeholder)
                     try:
-                        await user_message.reply(
-                            format_ng(reading, reason), mention_author=False,
-                            allowed_mentions=discord.AllowedMentions.none())
+                        payload = ng_challenge_payload(reading, reason)
+                        payload["message_reference"] = {
+                            "message_id": str(user_message.id),
+                            "channel_id": str(user_message.channel.id)}
+                        await self.bot.http.request(
+                            discord.http.Route(
+                                "POST", "/channels/{channel_id}/messages",
+                                channel_id=user_message.channel.id),
+                            json=payload)
                     except discord.HTTPException:
-                        pass
+                        try:
+                            await user_message.reply(
+                                format_ng(reading, reason), mention_author=False,
+                                allowed_mentions=discord.AllowedMentions.none())
+                        except discord.HTTPException:
+                            pass
                     return
                 return
         except Exception:
