@@ -33,6 +33,7 @@ from cogs.shiritori import (ALLIN_ANSWER_KIND, ALLIN_KIND,
                             format_allin_result, format_allin_start,
                             format_duplicate,
                             format_judged, format_judged_with_meaning,
+                            judged_collapsible_payload, ng_challenge_payload,
                             format_judging, format_mismatch, format_ng,
                             format_no_reading, format_not_kana, is_bot_output,
                             is_doubt_or_challenge, is_kana_only, kata_to_hira,
@@ -364,6 +365,53 @@ class FormatTests(unittest.TestCase):
         text = format_judged_with_meaning("算数", "数学", "", "う")
         self.assertEqual(text, format_judged("算数", "数学", "う"))
 
+    def test_judged_collapsible_payload(self):
+        payload = judged_collapsible_payload(
+            "算数", "数学", "数の計算や図形を扱う学問", "う", charge=15)
+        self.assertIsNone(payload["content"])
+        self.assertEqual(payload["embeds"], [])
+        self.assertEqual(payload["flags"], 1 << 15)
+        outer, collapsible, tail = payload["components"]
+        self.assertEqual(outer, {"type": 10, "content": "✅判定に合格しました"})
+        self.assertEqual(collapsible["type"], 24)
+        (item,) = collapsible["items"]
+        self.assertEqual(item["label"], "算数")
+        self.assertEqual(item["description"], "科目：数学（理系）")
+        self.assertFalse(item["expanded"])
+        (inner,) = item["components"]
+        self.assertEqual(
+            inner["content"],
+            "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問")
+        self.assertIn('# 次は「う」から', tail["content"])
+        self.assertIn("ダウト", tail["content"])
+        self.assertIn("-# チャージ：15", tail["content"])
+
+    def test_judged_collapsible_no_meaning_no_charge(self):
+        payload = judged_collapsible_payload("算数", "数学", "", "う")
+        tail = payload["components"][2]["content"]
+        self.assertNotIn("ダウト", tail)
+        self.assertNotIn("チャージ", tail)
+        inner = payload["components"][1]["items"][0]["components"][0]["content"]
+        self.assertNotIn("意味：", inner)
+
+    def test_judged_overflow_doubt_menu(self):
+        payload = judged_collapsible_payload("算数", "数学", "意味x", "う")
+        row = payload["components"][-1]
+        self.assertEqual(row["type"], 1)
+        menu = row["components"][0]
+        self.assertEqual(menu["type"], 25)
+        item = menu["groups"][0]["components"][0]
+        self.assertEqual(item["type"], 26)
+        self.assertEqual(item["custom_id"], "shiritori:doubt")
+        self.assertEqual(item["label"], "ダウト")
+
+    def test_ng_challenge_payload(self):
+        payload = ng_challenge_payload("さんすう", "簡単すぎます")
+        self.assertEqual(payload["flags"], 1 << 15)
+        self.assertIn("❌ 「さんすう」", payload["components"][0]["content"])
+        item = payload["components"][1]["components"][0]["groups"][0]["components"][0]
+        self.assertEqual(item["custom_id"], "shiritori:challenge")
+
     def test_judging(self):
         # 判定中の目印は判定結果と同じ形で、科目と意味だけ「判定中」
         self.assertEqual(
@@ -382,7 +430,7 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(
             format_ng("さんすう", "受験に出てこない言葉です"),
             "❌ 「さんすう」\n理由：受験に出てこない言葉です\n"
-            "-# このメッセージにチャレンジと返信して意図しない間違いを告発する")
+            "-# 誤判定だと思ったら下のメニューからチャレンジ（返信でも可）")
 
     def test_no_reading(self):
         self.assertEqual(
@@ -582,7 +630,8 @@ class StoreTests(unittest.TestCase):
 
 
 def fake_bot():
-    return SimpleNamespace(config={}, user=SimpleNamespace(id=1))
+    return SimpleNamespace(config={}, user=SimpleNamespace(id=1),
+                           http=SimpleNamespace(request=AsyncMock(return_value=None)))
 
 
 def fake_message(content, author_id=42):
@@ -1083,7 +1132,8 @@ class BotDecideRelayTests(unittest.IsolatedAsyncioTestCase):
 
 
 def fake_placeholder():
-    return SimpleNamespace(id=555, edit=AsyncMock(return_value=None),
+    return SimpleNamespace(id=555, channel=SimpleNamespace(id=999),
+                           edit=AsyncMock(return_value=None),
                            delete=AsyncMock(return_value=None),
                            add_reaction=AsyncMock(return_value=None))
 
@@ -1139,13 +1189,15 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
                          format_judging("算数", "う"))
         # 目印が判定結果（意味つき）に編集され、✅ が付く。
         # 変わるのは科目・意味の行だけで、次は「う」からは変わらない
-        placeholder.edit.assert_awaited_once()
-        edited = placeholder.edit.await_args.kwargs["content"]
+        placeholder.edit.assert_not_awaited()
+        payload = self.bot.http.request.await_args.kwargs["json"]
+        self.assertEqual(payload["flags"], 1 << 15)
+        inner = payload["components"][1]["items"][0]["components"][0]["content"]
         self.assertEqual(
-            edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
-                    "# 次は「う」から\n"
-                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する\n"
-                    "-# チャージ：10")
+            inner, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問")
+        tail = payload["components"][2]["content"]
+        self.assertIn('# 次は「う」から', tail)
+        self.assertIn("-# チャージ：10", tail)
         placeholder.add_reaction.assert_awaited_once_with("✅")
         raw.delete.assert_awaited_once()
         # 仮記録の科目が補完される
@@ -1176,13 +1228,15 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
                        "meaning": "数の計算や図形を扱う学問"}})
         await self.cog.on_message(msg)
         await self.cog._judge_tasks[0]
-        placeholder.edit.assert_awaited_once()
-        edited = placeholder.edit.await_args.kwargs["content"]
+        placeholder.edit.assert_not_awaited()
+        payload = self.bot.http.request.await_args.kwargs["json"]
+        self.assertEqual(payload["flags"], 1 << 15)
+        inner = payload["components"][1]["items"][0]["components"][0]["content"]
         self.assertEqual(
-            edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
-                    "# 次は「う」から\n"
-                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する\n"
-                    "-# チャージ：10")
+            inner, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問")
+        tail = payload["components"][2]["content"]
+        self.assertIn('# 次は「う」から', tail)
+        self.assertIn("-# チャージ：10", tail)
         placeholder.add_reaction.assert_awaited_once_with("✅")
         # 生投稿の読み取り・削除は行われない
         msg.channel.fetch_message.assert_not_awaited()
@@ -1212,8 +1266,8 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         # 目印は消され、❌ のメッセージが新たに送られる
         placeholder.delete.assert_awaited_once()
         placeholder.edit.assert_not_awaited()
-        self.assertEqual(msg.reply.await_count, 2)
-        ng_text = msg.reply.await_args_list[1].args[0]
+        self.assertEqual(msg.reply.await_count, 1)
+        ng_text = self.bot.http.request.await_args.kwargs["json"]["components"][0]["content"]
         self.assertIn('❌ 「さんすう」', ng_text)
         self.assertIn("受験に出てこない言葉です", ng_text)
         # 21時の減点対象として記録され、重複チェックの記録は残る
@@ -1332,12 +1386,11 @@ class SelfJudgeWatchTests(unittest.IsolatedAsyncioTestCase):
                          format_judging("算数", "う"))
         # 目印が判定結果（意味つき）に編集され、✅ が付く。
         # 変わるのは科目・意味の行だけで、次は「う」からは変わらない
-        placeholder.edit.assert_awaited_once()
-        edited = placeholder.edit.await_args.kwargs["content"]
-        self.assertEqual(
-            edited, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問\n\n"
-                    "# 次は「う」から\n"
-                    "-# このメッセージに「ダウト」と返信して意図的な嘘を告発する")
+        placeholder.edit.assert_not_awaited()
+        payload = self.bot.http.request.await_args.kwargs["json"]
+        inner = payload["components"][1]["items"][0]["components"][0]["content"]
+        self.assertIn("## 算数", inner)
+        self.assertNotIn("チャージ", payload["components"][2]["content"])
         placeholder.add_reaction.assert_awaited_once_with("✅")
         raw.delete.assert_awaited_once()
         # 仮記録の科目が補完される
@@ -1379,8 +1432,8 @@ class SelfJudgeWatchTests(unittest.IsolatedAsyncioTestCase):
         # 目印は消され、❌ のメッセージが新たに送られる
         placeholder.delete.assert_awaited_once()
         placeholder.edit.assert_not_awaited()
-        self.assertEqual(msg.reply.await_count, 2)
-        ng_text = msg.reply.await_args_list[1].args[0]
+        self.assertEqual(msg.reply.await_count, 1)
+        ng_text = self.bot.http.request.await_args.kwargs["json"]["components"][0]["content"]
         self.assertIn('❌ 「さんすう」', ng_text)
         self.assertIn("受験に出てこない言葉です", ng_text)
         # Botの用語は減点しない。重複チェックの記録は残る
