@@ -945,38 +945,30 @@ def format_judged_with_meaning(kanji: str, subject: str, meaning: str,
 IS_COMPONENTS_V2 = 1 << 15
 
 
-def judged_collapsible_payload(kanji: str, subject: str, meaning: str,
-                               next_kana: str, ended_with_n: bool = False,
-                               prev_kana: str = "",
-                               charge: int | None = None) -> dict:
-    """合格判定メッセージを Components V2 + 折りたたみで編集する payload。
+def passed_mention_payload(user_id: int, kanji: str, subject: str,
+                           meaning: str, judged_message_id: int) -> dict:
+    """判定合格後のメンション付きメッセージ（Components V2）の payload。
 
-    外側: 合格の旨、次は「X」から、ダウトフッター、チャージ。
-    折りたたみの中: 「## 用語」（h2）、科目、意味。
-    既存メッセージの編集で IS_COMPONENTS_V2 を付けるときは、互換性の
-    無い content / embeds を空にリセットする必要がある（Discord公式）。
-    編集後は content が空になるため、判定文を読む連携先（ニックネーム・
-    「う」サービス・ホームページ更新・ダウト監視）は components 内の
-    Text Display を読む形に合わせてある。
+    判定メッセージ自体は従来通り通常の文字で表示し、折りたたみ
+    （Collapsible type 24、用語h2・科目・意味）とダウトの
+    オーバーフローメニューはこちらに付ける（2026-12-28のすけ指示）。
+    メンションは Text Display 内の <@id> + allowed_mentions.users で
+    通知として効く。ダウトメニューの custom_id に対象判定メッセージIDを
+    含め、受付投稿経由でダウト記録（message_id=判定メッセージID）と
+    突き合わせられるようにする。
     """
     field = field_of(subject) or ""
     label = f"科目：{subject}" + (f"（{field}）" if field else "")
     inner = [f"## {kanji}", label]
     if meaning:
         inner.append(f"意味：{meaning}")
-    outer = [f"# 次は「{next_kana}」から"]
-    if ended_with_n:
-        outer.insert(0, f"「ん」で終わるので、1つ前の「{prev_kana}」から続けます")
-    if meaning:
-        outer.append("-# 意味に嘘があれば下のメニューからダウト（返信でも可）")
-    if charge is not None:
-        outer.append(f"-# チャージ：{charge}")
     return {
-        "content": None,
-        "embeds": [],
         "flags": IS_COMPONENTS_V2,
+        "allowed_mentions": {"users": [str(user_id)]},
         "components": [
-            {"type": 10, "content": "✅判定に合格しました"},
+            {"type": 10, "content":
+                f"<@{user_id}> ✅判定に合格しました\n"
+                "意味に嘘が含まれていればダウト！"},
             {"type": 24, "items": [{
                 "label": kanji[:100],
                 "description": label[:100],
@@ -985,8 +977,7 @@ def judged_collapsible_payload(kanji: str, subject: str, meaning: str,
                     {"type": 10, "content": "\n".join(inner)},
                 ],
             }]},
-            {"type": 10, "content": "\n".join(outer)},
-        ] + ([overflow_row("shiritori:doubt", "ダウト",
+        ] + ([overflow_row(f"shiritori:doubt:{judged_message_id}", "ダウト",
                             "意味の意図的な嘘を告発する")] if meaning else []),
     }
 
@@ -1498,8 +1489,10 @@ class Shiritori(commands.Cog):
         """
         if interaction.type != discord.InteractionType.component:
             return
-        custom_id = (interaction.data or {}).get("custom_id")
-        if custom_id not in ("shiritori:doubt", "shiritori:challenge"):
+        custom_id = (interaction.data or {}).get("custom_id") or ""
+        is_doubt = custom_id == "shiritori:doubt" or \
+            custom_id.startswith("shiritori:doubt:")
+        if not is_doubt and custom_id != "shiritori:challenge":
             return
         if interaction.message is None or interaction.channel is None:
             return
@@ -1508,8 +1501,13 @@ class Shiritori(commands.Cog):
                 ChallengeReasonModal(interaction.message))
             return
         try:
+            target = custom_id.split(":", 2)[2] if ":" in custom_id[15:] else ""
+            receipt = f"-# ダウト受付 user:{interaction.user.id}"
+            if target.isdigit():
+                # 対象判定メッセージID（ダウト記録の message_id と突き合わせ）
+                receipt += f" target:{target}"
             await interaction.channel.send(
-                f"-# ダウト受付 user:{interaction.user.id}",
+                receipt,
                 reference=interaction.message, mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
@@ -1858,37 +1856,36 @@ class Shiritori(commands.Cog):
                         charge = self.store.add_charge(
                             user_message.author.id,
                             charge_for_difficulty(judged.get("difficulty")))
-                    payload = judged_collapsible_payload(
-                        term, subject, judged.get("meaning", ""),
-                        next_kana, ended_with_n=ended_with_n,
-                        prev_kana=prev_kana, charge=charge)
+                    # 判定メッセージは従来通り通常の文字で表示する
                     try:
-                        # Collapsible は discord.py 2.7.1 に無いため生APIで編集
-                        await self.bot.http.request(
-                            discord.http.Route(
-                                "PATCH",
-                                "/channels/{channel_id}/messages/{message_id}",
-                                channel_id=placeholder.channel.id,
-                                message_id=placeholder.id),
-                            json=payload)
+                        await placeholder.edit(
+                            content=format_judged_with_meaning(
+                                term, subject, judged.get("meaning", ""),
+                                next_kana, ended_with_n=ended_with_n,
+                                prev_kana=prev_kana, charge=charge))
                     except discord.HTTPException:
-                        # 折りたたみ編集に失敗したら従来文面で出す
-                        LOGGER.exception("しりとり判定文の折りたたみ編集に失敗")
-                        try:
-                            await placeholder.edit(
-                                content=format_judged_with_meaning(
-                                    term, subject, judged.get("meaning", ""),
-                                    next_kana, ended_with_n=ended_with_n,
-                                    prev_kana=prev_kana, charge=charge))
-                        except discord.HTTPException:
-                            pass
+                        pass
                     if not by_bot:
+                        # 折りたたみ（用語h2・科目・意味）とダウトメニューは
+                        # メンション付き合格メッセージ側に付ける
                         try:
-                            await channel.send(
-                                f"<@{user_message.author.id}> ✅判定に合格しました\n"
-                                "意味に嘘が含まれていればダウト！")
+                            await self.bot.http.request(
+                                discord.http.Route(
+                                    "POST", "/channels/{channel_id}/messages",
+                                    channel_id=channel.id),
+                                json=passed_mention_payload(
+                                    user_message.author.id, term, subject,
+                                    judged.get("meaning", ""), placeholder.id))
                         except discord.HTTPException:
-                            pass
+                            LOGGER.exception(
+                                "しりとり合格メンションの折りたたみ送信に失敗")
+                            try:
+                                await channel.send(
+                                    f"<@{user_message.author.id}> "
+                                    "✅判定に合格しました\n"
+                                    "意味に嘘が含まれていればダウト！")
+                            except discord.HTTPException:
+                                pass
                     await self._react(placeholder, "✅")
                     return
                 if judged["verdict"] == "ng":
