@@ -33,7 +33,7 @@ from cogs.shiritori import (ALLIN_ANSWER_KIND, ALLIN_KIND,
                             format_allin_result, format_allin_start,
                             format_duplicate,
                             format_judged, format_judged_with_meaning,
-                            judged_collapsible_payload, ng_challenge_payload,
+                            passed_mention_payload, ng_challenge_payload,
                             format_judging, format_mismatch, format_ng,
                             format_no_reading, format_not_kana, is_bot_output,
                             is_doubt_or_challenge, is_kana_only, kata_to_hira,
@@ -365,14 +365,15 @@ class FormatTests(unittest.TestCase):
         text = format_judged_with_meaning("算数", "数学", "", "う")
         self.assertEqual(text, format_judged("算数", "数学", "う"))
 
-    def test_judged_collapsible_payload(self):
-        payload = judged_collapsible_payload(
-            "算数", "数学", "数の計算や図形を扱う学問", "う", charge=15)
-        self.assertIsNone(payload["content"])
-        self.assertEqual(payload["embeds"], [])
+    def test_passed_mention_payload(self):
+        # 折りたたみはメンション付き合格メッセージ側。判定文は通常文面
+        payload = passed_mention_payload(
+            42, "算数", "数学", "数の計算や図形を扱う学問", 555)
         self.assertEqual(payload["flags"], 1 << 15)
-        outer, collapsible, tail = payload["components"]
-        self.assertEqual(outer, {"type": 10, "content": "✅判定に合格しました"})
+        self.assertEqual(payload["allowed_mentions"], {"users": ["42"]})
+        outer, collapsible, row = payload["components"]
+        self.assertEqual(outer, {"type": 10, "content":
+            "<@42> ✅判定に合格しました\n意味に嘘が含まれていればダウト！"})
         self.assertEqual(collapsible["type"], 24)
         (item,) = collapsible["items"]
         self.assertEqual(item["label"], "算数")
@@ -382,28 +383,16 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(
             inner["content"],
             "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問")
-        self.assertIn('# 次は「う」から', tail["content"])
-        self.assertIn("ダウト", tail["content"])
-        self.assertIn("-# チャージ：15", tail["content"])
+        # ダウトメニューは対象判定メッセージIDを含む
+        menu_item = row["components"][0]["groups"][0]["components"][0]
+        self.assertEqual(menu_item["custom_id"], "shiritori:doubt:555")
+        self.assertEqual(menu_item["label"], "ダウト")
 
-    def test_judged_collapsible_no_meaning_no_charge(self):
-        payload = judged_collapsible_payload("算数", "数学", "", "う")
-        tail = payload["components"][2]["content"]
-        self.assertNotIn("ダウト", tail)
-        self.assertNotIn("チャージ", tail)
+    def test_passed_mention_no_meaning_no_doubt_menu(self):
+        payload = passed_mention_payload(42, "算数", "数学", "", 555)
+        self.assertEqual(len(payload["components"]), 2)
         inner = payload["components"][1]["items"][0]["components"][0]["content"]
         self.assertNotIn("意味：", inner)
-
-    def test_judged_overflow_doubt_menu(self):
-        payload = judged_collapsible_payload("算数", "数学", "意味x", "う")
-        row = payload["components"][-1]
-        self.assertEqual(row["type"], 1)
-        menu = row["components"][0]
-        self.assertEqual(menu["type"], 25)
-        item = menu["groups"][0]["components"][0]
-        self.assertEqual(item["type"], 26)
-        self.assertEqual(item["custom_id"], "shiritori:doubt")
-        self.assertEqual(item["label"], "ダウト")
 
     def test_ng_challenge_payload(self):
         payload = ng_challenge_payload("さんすう", "簡単すぎます")
@@ -1189,15 +1178,16 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
                          format_judging("算数", "う"))
         # 目印が判定結果（意味つき）に編集され、✅ が付く。
         # 変わるのは科目・意味の行だけで、次は「う」からは変わらない
-        placeholder.edit.assert_not_awaited()
+        # 判定メッセージは従来通り通常の文字で編集される
+        placeholder.edit.assert_awaited_once_with(content=format_judged_with_meaning(
+            "算数", "数学", "数の計算や図形を扱う学問", "う", charge=10))
+        # 折りたたみはメンション付き合格メッセージ側（生API送信）
         payload = self.bot.http.request.await_args.kwargs["json"]
         self.assertEqual(payload["flags"], 1 << 15)
+        self.assertEqual(payload["allowed_mentions"], {"users": ["42"]})
         inner = payload["components"][1]["items"][0]["components"][0]["content"]
         self.assertEqual(
             inner, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問")
-        tail = payload["components"][2]["content"]
-        self.assertIn('# 次は「う」から', tail)
-        self.assertIn("-# チャージ：10", tail)
         placeholder.add_reaction.assert_awaited_once_with("✅")
         raw.delete.assert_awaited_once()
         # 仮記録の科目が補完される
@@ -1213,9 +1203,12 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_ok_sends_mention_message(self):
         msg, placeholder, raw = await self._answer_and_await_judgement(
             '{"verdict": "ok", "subject": "数学", "meaning": "数の計算や図形を扱う学問"}')
-        # 目印の編集とは別に、投稿者へのメンション付きで合格を送る
-        msg.channel.send.assert_awaited_once_with(
-            "<@42> ✅判定に合格しました\n意味に嘘が含まれていればダウト！")
+        # 目印の編集とは別に、投稿者へのメンション付き合格を
+        # 折りたたみ付きComponents V2で送る（生API）
+        msg.channel.send.assert_not_awaited()
+        payload = self.bot.http.request.await_args.kwargs["json"]
+        self.assertIn("<@42> ✅判定に合格しました",
+                      payload["components"][0]["content"])
 
     async def test_ok_from_saved_result_without_post(self):
         # /relay/result 経由：判定JSONはチャンネルに投稿されず、
@@ -1228,15 +1221,16 @@ class JudgeWatchTests(unittest.IsolatedAsyncioTestCase):
                        "meaning": "数の計算や図形を扱う学問"}})
         await self.cog.on_message(msg)
         await self.cog._judge_tasks[0]
-        placeholder.edit.assert_not_awaited()
+        # 判定メッセージは従来通り通常の文字で編集される
+        placeholder.edit.assert_awaited_once_with(content=format_judged_with_meaning(
+            "算数", "数学", "数の計算や図形を扱う学問", "う", charge=10))
+        # 折りたたみはメンション付き合格メッセージ側（生API送信）
         payload = self.bot.http.request.await_args.kwargs["json"]
         self.assertEqual(payload["flags"], 1 << 15)
+        self.assertEqual(payload["allowed_mentions"], {"users": ["42"]})
         inner = payload["components"][1]["items"][0]["components"][0]["content"]
         self.assertEqual(
             inner, "## 算数\n科目：数学（理系）\n意味：数の計算や図形を扱う学問")
-        tail = payload["components"][2]["content"]
-        self.assertIn('# 次は「う」から', tail)
-        self.assertIn("-# チャージ：10", tail)
         placeholder.add_reaction.assert_awaited_once_with("✅")
         # 生投稿の読み取り・削除は行われない
         msg.channel.fetch_message.assert_not_awaited()
@@ -1386,11 +1380,10 @@ class SelfJudgeWatchTests(unittest.IsolatedAsyncioTestCase):
                          format_judging("算数", "う"))
         # 目印が判定結果（意味つき）に編集され、✅ が付く。
         # 変わるのは科目・意味の行だけで、次は「う」からは変わらない
-        placeholder.edit.assert_not_awaited()
-        payload = self.bot.http.request.await_args.kwargs["json"]
-        inner = payload["components"][1]["items"][0]["components"][0]["content"]
-        self.assertIn("## 算数", inner)
-        self.assertNotIn("チャージ", payload["components"][2]["content"])
+        # Bot自身の用語も判定メッセージは通常文面。メンションは送らない
+        placeholder.edit.assert_awaited_once_with(content=format_judged_with_meaning(
+            "算数", "数学", "数の計算や図形を扱う学問", "う"))
+        self.bot.http.request.assert_not_awaited()
         placeholder.add_reaction.assert_awaited_once_with("✅")
         raw.delete.assert_awaited_once()
         # 仮記録の科目が補完される
