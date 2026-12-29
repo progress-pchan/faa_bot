@@ -231,3 +231,75 @@ class FallbackLaterTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def make_bot_message(content="<@999> こんにちは", msg_id=30, bot_id=777,
+                     mentions=True, reply_to_author=None):
+    message = make_message(content, msg_id=msg_id)
+    message.author = SimpleNamespace(id=bot_id, bot=True, display_name="他Bot")
+    if not mentions:
+        message.mentions = []
+    if reply_to_author is not None:
+        message.reference = SimpleNamespace(
+            message_id=1,
+            resolved=SimpleNamespace(author=SimpleNamespace(id=reply_to_author)))
+    return message
+
+
+class BotReplyTests(unittest.IsolatedAsyncioTestCase):
+    def make_cog(self, config=None):
+        relay = make_relay_stub()
+        cog = make_routing_cog(relay=relay)
+        cog.state = {"bot_reply": {"1": config}} if config is not None else {}
+        cog._bot_reply_turns = {}
+        return cog, relay
+
+    async def test_allowed_bot_mention_is_enqueued(self):
+        cog, relay = self.make_cog({"777": 3})
+        message = make_bot_message()
+        await cog.on_message(message)
+        relay.enqueue_mention.assert_awaited_once_with(message, "こんにちは")
+        self.assertEqual(len(cog.scheduled), 1)
+
+    async def test_unlisted_bot_is_ignored(self):
+        cog, relay = self.make_cog({"888": 3})
+        await cog.on_message(make_bot_message())
+        relay.enqueue_mention.assert_not_awaited()
+        self.assertEqual(cog.scheduled, [])
+
+    async def test_allowed_bot_reply_to_me_without_mention(self):
+        cog, relay = self.make_cog({"777": 3})
+        message = make_bot_message("続きです", mentions=False, reply_to_author=999)
+        await cog.on_message(message)
+        relay.enqueue_mention.assert_awaited_once_with(message, "続きです")
+
+    async def test_allowed_bot_without_mention_or_reply_is_ignored(self):
+        cog, relay = self.make_cog({"777": 3})
+        await cog.on_message(make_bot_message("独り言", mentions=False))
+        relay.enqueue_mention.assert_not_awaited()
+
+    async def test_per_turn_limit_and_human_reset(self):
+        cog, relay = self.make_cog({"777": 2})
+        await cog.on_message(make_bot_message(msg_id=31))
+        await cog.on_message(make_bot_message(msg_id=32))
+        await cog.on_message(make_bot_message(msg_id=33))
+        self.assertEqual(relay.enqueue_mention.await_count, 2)
+        # 人間が話しかけるとターンが区切られ、再び返信できる
+        await cog.on_message(make_message("<@999> 続けて", msg_id=34))
+        await cog.on_message(make_bot_message(msg_id=35))
+        self.assertEqual(relay.enqueue_mention.await_count, 4)   # 人間分+Bot分
+
+    async def test_bot_urgent_and_deep_stay_on_relay(self):
+        cog, relay = self.make_cog({"777": 3})
+        await cog.on_message(make_bot_message("<@999> すぐに返答して深く考えて"))
+        cog._respond.assert_not_awaited()
+        relay.enqueue_mention.assert_awaited_once()
+
+    def test_default_config_is_sakurai_only(self):
+        cog, _ = self.make_cog()
+        self.assertEqual(cog._bot_reply_config(ar.DM_HOME_GUILD_ID),
+                         {1568071718218768394: ar.BOT_REPLY_DEFAULT_MAX_PER_TURN})
+        self.assertEqual(cog._bot_reply_config(1), {})
+        # 設定済み（空）サーバーでは既定値に戻らない
+        cog.state = {"bot_reply": {str(ar.DM_HOME_GUILD_ID): {}}}
+        self.assertEqual(cog._bot_reply_config(ar.DM_HOME_GUILD_ID), {})

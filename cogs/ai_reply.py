@@ -86,6 +86,18 @@ ACK_REACTION = "👍"   # メンション検知と同時にコード側が付け
 # （深志学術ネットワーク）のメンバーだけに絞り、それ以外からのDMは無視する。
 # DMの本文・送信者情報はBot側のログへ出さない（ログは message_id のみ）。
 DM_HOME_GUILD_ID = 1502415792036249734
+# 指定した他Botへの返信（会話ループ対策つき）。既定では櫻井botだけを許可し、
+# 1ターン（人間の発言から次の人間の発言まで、同じチャンネル）あたり
+# BOT_REPLY_DEFAULT_MAX_PER_TURN 回まで返信する。サーバー管理者は
+# /ai bot-reply-set・bot-reply-remove・bot-reply-show で対象Botと上限を
+# 変更できる（設定は ai_state.json の bot_reply に保存。設定したサーバーでは
+# 既定値ではなく保存値を使う）。
+BOT_REPLY_DEFAULT_MAX_PER_TURN = 3
+BOT_REPLY_MAX_PER_TURN_LIMIT = 20   # 設定できる上限回数の最大値
+BOT_REPLY_TURN_TIMEOUT_SECONDS = 1800   # 人間の発言がなくてもこの秒数でターンを区切る
+DEFAULT_BOT_REPLY: dict[int, dict[int, int]] = {
+    DM_HOME_GUILD_ID: {1568071718218768394: BOT_REPLY_DEFAULT_MAX_PER_TURN},   # 櫻井bot
+}
 URGENT_TRIGGERS = (
     # 日本語（「すぐに返答」「いますぐに」のような即時返答の明示）
     "すぐに返答", "すぐ返答", "いますぐ", "今すぐ", "すぐに答えて", "すぐに返して",
@@ -234,6 +246,8 @@ class AIReply(commands.Cog):
         self.state_path = Path(config.get("AI_STATE_PATH") or STATE_FILE)
         self.state = self._load_state()
         self._user_searches: dict[int, tuple[str, int]] = {}
+        # 指定Botへの返信回数（(guild_id, channel_id, bot_id) -> (回数, 最終受付時刻)）
+        self._bot_reply_turns: dict[tuple[int, int, int], tuple[int, float]] = {}
         self.last_limits: dict | None = None   # 直近のGroq応答のレート制限ヘッダー
 
     # ---------- 保存データ（口調・利用量） ----------
@@ -244,6 +258,8 @@ class AIReply(commands.Cog):
             data = {}
         data.setdefault("personas", {})
         data.setdefault("usage", {})
+        if not isinstance(data.get("bot_reply"), dict):
+            data["bot_reply"] = {}
         return data
 
     def _save_state(self):
@@ -350,6 +366,115 @@ class AIReply(commands.Cog):
         self._save_state()
         await interaction.response.send_message("口調設定を既定に戻しました。", ephemeral=True)
 
+
+    # ---------- 指定Botへの返信設定 ----------
+    def _bot_reply_config(self, guild_id: int | None) -> dict[int, int]:
+        """そのサーバーで返信してよい他Botと上限回数 {bot_id: max_per_turn}。
+
+        /ai bot-reply-set 等で設定済みのサーバーは保存値（空でも）を使い、
+        未設定のサーバーだけ DEFAULT_BOT_REPLY を使う。
+        """
+        state = getattr(self, "state", None) or {}
+        saved = state.get("bot_reply") or {}
+        if str(guild_id) in saved:
+            raw = saved.get(str(guild_id)) or {}
+            config = {}
+            if isinstance(raw, dict):
+                for bot_id, limit in raw.items():
+                    try:
+                        bot_id_i, limit_i = int(bot_id), int(limit)
+                    except (TypeError, ValueError):
+                        continue
+                    if limit_i > 0:
+                        config[bot_id_i] = min(limit_i, BOT_REPLY_MAX_PER_TURN_LIMIT)
+            return config
+        return dict(DEFAULT_BOT_REPLY.get(guild_id or 0, {}))
+
+    def _bot_reply_max(self, message: discord.Message) -> int:
+        """このBot投稿への返信上限回数。許可されていないBotは 0。"""
+        if message.guild is None or message.author.id == getattr(self.bot.user, "id", None):
+            return 0
+        return self._bot_reply_config(message.guild.id).get(message.author.id, 0)
+
+    def _claim_bot_reply_turn(self, message: discord.Message, max_per_turn: int) -> bool:
+        """1ターンあたりの上限内なら回数を数えて True。超えていれば False。
+
+        ターンは同じチャンネルでの人間の発言で区切る（on_message でリセット）。
+        人間の発言が無いまま BOT_REPLY_TURN_TIMEOUT_SECONDS たった場合も区切る。
+        """
+        if max_per_turn <= 0:
+            return False
+        turns = getattr(self, "_bot_reply_turns", None)
+        if turns is None:
+            turns = self._bot_reply_turns = {}
+        key = (message.guild.id, message.channel.id, message.author.id)
+        now = time.monotonic()
+        count, last = turns.get(key, (0, 0.0))
+        if now - last > BOT_REPLY_TURN_TIMEOUT_SECONDS:
+            count = 0
+        if count >= max_per_turn:
+            return False
+        turns[key] = (count + 1, now)
+        return True
+
+    def _reset_bot_reply_turns(self, guild_id: int, channel_id: int):
+        """人間の発言があったチャンネルのBot返信回数をリセットする。"""
+        turns = getattr(self, "_bot_reply_turns", None)
+        if not turns:
+            return
+        for key in [k for k in turns if k[0] == guild_id and k[1] == channel_id]:
+            del turns[key]
+
+    @ai.command(name="bot-reply-set",
+                description="返信してよい他Botと1ターンあたりの上限回数を設定（サーバー管理権限が必要）")
+    @app_commands.describe(bot="返信を許可するBot", max_per_turn="1ターンあたりの返信上限回数（1〜20）")
+    async def bot_reply_set(self, interaction: discord.Interaction, bot: discord.User,
+                            max_per_turn: app_commands.Range[int, 1, BOT_REPLY_MAX_PER_TURN_LIMIT]):
+        if not self._can_edit_persona(interaction):
+            await interaction.response.send_message("この操作にはサーバー管理の権限が必要です。", ephemeral=True)
+            return
+        if not bot.bot or bot.id == getattr(self.bot.user, "id", None):
+            await interaction.response.send_message("対象は他のBotを指定してください。", ephemeral=True)
+            return
+        # 未設定サーバーでは既定値を土台にして、既定の許可を消さずに変更する
+        config = self._bot_reply_config(interaction.guild_id)
+        config[bot.id] = int(max_per_turn)
+        self.state.setdefault("bot_reply", {})[str(interaction.guild_id)] = {
+            str(bot_id): limit for bot_id, limit in config.items()}
+        self._save_state()
+        await interaction.response.send_message(
+            f"<@{bot.id}> への返信を許可しました（1ターンあたり最大{int(max_per_turn)}回）。",
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @ai.command(name="bot-reply-remove",
+                description="他Botへの返信許可を取り消す（サーバー管理権限が必要）")
+    @app_commands.describe(bot="返信許可を取り消すBot")
+    async def bot_reply_remove(self, interaction: discord.Interaction, bot: discord.User):
+        if not self._can_edit_persona(interaction):
+            await interaction.response.send_message("この操作にはサーバー管理の権限が必要です。", ephemeral=True)
+            return
+        config = self._bot_reply_config(interaction.guild_id)
+        config.pop(bot.id, None)
+        self.state.setdefault("bot_reply", {})[str(interaction.guild_id)] = {
+            str(bot_id): limit for bot_id, limit in config.items()}
+        self._save_state()
+        await interaction.response.send_message(
+            f"<@{bot.id}> への返信許可を取り消しました。",
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @ai.command(name="bot-reply-show", description="返信してよい他Botと上限回数を表示")
+    async def bot_reply_show(self, interaction: discord.Interaction):
+        config = self._bot_reply_config(interaction.guild_id)
+        if not config:
+            body = "返信してよい他Botは設定されていません。"
+        else:
+            body = "\n".join(
+                f"・<@{bot_id}>: 1ターンあたり最大{limit}回"
+                for bot_id, limit in sorted(config.items()))
+        await interaction.response.send_message(
+            f"**指定Botへの返信**\n{body}", ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none())
+
     @ai.command(name="usage", description="Groq無料枠の利用状況を表示")
     async def usage(self, interaction: discord.Interaction):
         today = datetime.now(JST).date().isoformat()
@@ -454,8 +579,40 @@ class AIReply(commands.Cog):
     async def on_message(self, message: discord.Message):
         if not AI_REPLY_ENABLED or self.bot.user is None:
             return
-        if message.author.bot or message.mention_everyone:
+        if message.mention_everyone:
             return
+        # 人間がこのBotか指定Botへ話しかけたら、そのチャンネルのBot返信ターンを
+        # 区切る（無関係な人間の雑談では区切らない）
+        if not message.author.bot and message.guild is not None:
+            addressed = {self.bot.user.id, *self._bot_reply_config(message.guild.id)}
+            ref = getattr(message, "reference", None)
+            resolved = getattr(ref, "resolved", None) if ref is not None else None
+            reply_to = getattr(getattr(resolved, "author", None), "id", None)
+            if reply_to in addressed or any(user.id in addressed for user in message.mentions):
+                self._reset_bot_reply_turns(message.guild.id, message.channel.id)
+        # 他Botの投稿は、指定Bot（/ai bot-reply-set）で、メンションか
+        # このBotの投稿への返信があり、1ターンあたりの上限内のときだけ対応する。
+        # それ以外のBot投稿には反応しない（会話ループ対策）。
+        from_allowed_bot = False
+        if message.author.bot:
+            max_per_turn = self._bot_reply_max(message)
+            if not max_per_turn:
+                return
+            mentioned = any(user.id == self.bot.user.id for user in message.mentions)
+            ref = getattr(message, "reference", None)
+            resolved = getattr(ref, "resolved", None) if ref is not None else None
+            reply_to_me = bool(resolved is not None
+                               and getattr(getattr(resolved, "author", None), "id", None)
+                               == self.bot.user.id)
+            if not mentioned and not reply_to_me:
+                return
+            if not self._allowed_place(message):
+                return
+            if not self._claim_bot_reply_turn(message, max_per_turn):
+                LOGGER.info("指定Botへの返信が1ターンの上限に達したため見送ります "
+                            "(author_id=%s, channel_id=%s)", message.author.id, message.channel.id)
+                return
+            from_allowed_bot = True
         # BotへのDM（1対1）はメンションなしでも宛先がBotなので対応する。
         # 対象は深志学術ネットワークのメンバーだけ（それ以外は無視）。
         is_dm = message.guild is None
@@ -464,7 +621,7 @@ class AIReply(commands.Cog):
                 return
             if not await self._is_home_member(message.author.id):
                 return
-        else:
+        elif not from_allowed_bot:
             if not any(user.id == self.bot.user.id for user in message.mentions):
                 return
             manual = self.bot.get_cog("ManualDM")
@@ -478,12 +635,12 @@ class AIReply(commands.Cog):
         if not question:
             if is_dm and message.attachments:
                 pass   # 添付だけのDMは、添付情報つきで連携先へ渡す
-            elif is_dm:
-                return   # 本文も添付もないDM（スタンプ等）は無視する
+            elif is_dm or from_allowed_bot:
+                return   # 本文も添付もないDM・指定Botの空メンションは無視する
             else:
                 await self._safe_reply(message, EMPTY_TEXT)
                 return
-        deep_body = detect_deep(question)
+        deep_body = None if from_allowed_bot else detect_deep(question)
         deep = deep_body is not None
         if deep:
             question = deep_body
@@ -496,11 +653,11 @@ class AIReply(commands.Cog):
         groq_question = question
         if message.attachments:
             groq_question = (question + "\n（添付ファイルあり。内容は読めません）").strip()
-        if not deep:
+        if not deep and not from_allowed_bot:
             tokuhen = self.bot.get_cog("Tokuhen")   # 前期特編の時間割はAIを使わず即答する（利用回数にも数えない）
             if tokuhen is not None and await tokuhen.try_handle(message, question):
                 return
-        if deep or is_urgent(question):
+        if deep or (not from_allowed_bot and is_urgent(question)):
             await self._respond(message, groq_question, deep)
         else:
             # 通常のメンション・DMは連携先Claudeが処理する。リレーが有効なら
@@ -549,7 +706,8 @@ class AIReply(commands.Cog):
                     queued = False
                     try:
                         ops = self.bot.get_cog("ChatOps")   # タスク・好感度などの操作依頼ならここで実行する
-                        if not deep and ops is not None and await ops.try_handle(message, self):
+                        if (not deep and not message.author.bot and ops is not None
+                                and await ops.try_handle(message, self)):
                             handled = True
                         elif deep:
                             # Deepは操作依頼ではなく「考える」依頼として扱い、ChatOpsには回さない
