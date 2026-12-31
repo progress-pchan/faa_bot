@@ -54,7 +54,7 @@ def collect_entries(messages, target: datetime) -> list:
     """メッセージ一覧からランキング用のエントリーを集める。
 
     ユーザーごとに、合図の後の最初の 1 通と、合図の前の最初の 1 通（フライング）
-    を拾う。1 人が両方を送った場合は両方入る。ボットの発言は除外。
+    を拾う。1 人が両方を送った場合は両方入る。ボットや webhook の発言も対象にする。
     返すのは (kind, author, created_at, content) のリスト（送信順）。
     kind は "flying" か "ranked"。
     """
@@ -63,8 +63,6 @@ def collect_entries(messages, target: datetime) -> list:
     entries = []
     for msg in sorted(messages, key=lambda m: m.created_at):
         author = msg.author
-        if getattr(author, "bot", False):
-            continue
         uid = getattr(author, "id", None)
         if uid is None:
             uid = _display(author)
