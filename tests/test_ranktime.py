@@ -78,10 +78,20 @@ class CollectEntriesTests(unittest.TestCase):
         self.assertEqual(entries[0][0], "flying")
         self.assertEqual(entries[1][0], "ranked")
 
-    def test_bot_excluded(self):
+    def test_bot_included(self):
         bot = fake_author(9, "@BOT", bot=True)
         msgs = [fake_message(bot, at(0, 0, 0, 100), "bot")]
-        self.assertEqual(collect_entries(msgs, TARGET), [])
+        entries = collect_entries(msgs, TARGET)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0][0], "ranked")
+
+    def test_webhook_included(self):
+        hook = fake_author(10, "@HOOK", bot=True)
+        msgs = [SimpleNamespace(author=hook, created_at=at(0, 0, 0, 200),
+                                 content="webhook", webhook_id=12345)]
+        entries = collect_entries(msgs, TARGET)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0][0], "ranked")
 
     def test_exact_target_is_ranked(self):
         a = fake_author(1, "@A")
